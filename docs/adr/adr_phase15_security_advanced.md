@@ -2418,7 +2418,7 @@ stops the restricted application role from rewriting history, but nothing stoppe
 with DIRECT database credentials (a compromised application credential, a mis-scoped
 migration, a superuser session, a restored backup) from silently rewriting or truncating
 the log with no detection at all. `rag_app.audit.record_event` now also computes and stores
-a per-row keyed hash (`prev_hash`/`hash`, migration `0026_audit_hash_chain`); `rag_app.
+a per-row keyed hash (`prev_hash`/`hash`, migration `0027_audit_hash_chain`); `rag_app.
 audit_chain_verify` is the offline, read-only CLI that walks the chain and reports the
 first break.
 

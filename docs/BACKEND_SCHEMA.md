@@ -544,15 +544,15 @@ request is pending — same discipline as 0006's role-downgrade refusal: once th
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
 
-## 17. Migration 0026_audit_hash_chain — written against this
+## 17. Migration 0027_audit_hash_chain — written against this
 worktree's head at the time this block started (0025_conversation_model); number/
 `down_revision` renumbered onto `next`'s actual head at merge time if needed
 
 | Table / column | Columns (type; nullable = null) | Notes |
 |---|---|---|
-| `audit_events.prev_hash` (0026) | text, nullable | The previous row's `hash` at write time (or a fixed genesis sentinel for the first hash-protected row), set by `rag_app.audit.record_event`. `NULL` on every row written before this migration — an honest "unprotected" marker, never a backfilled chain. |
-| `audit_events.hash` (0026) | text, nullable | `HMAC-SHA256(secret, domain_tag \|\| field(prev_hash) \|\| field(event_type) \|\| field(result) \|\| field(ip_hmac) \|\| field(target))`, where `field(x)` is a length-prefixed encoding — never a bare separator character, which would let a crafted field value be re-partitioned into an adjacent one while keeping the same stored hash — `target` is included for every event type EXCEPT the two `rag_app.erasure` legitimately pseudonymises (`login_failure`/`lockout`); `user_id`/`user_id_hmac` are never inputs (see the next row). `NULL` on every pre-migration row, same reasoning as `prev_hash`. |
-| `audit_events.user_id_hmac` (0026) | text, nullable | `HMAC-SHA256(secret, user_id)`, write-time only, same dedicated secret as `hash`/`prev_hash`. NOT a hash-chain input — checked independently (`rag_app.audit.user_id_hmac_problem`) so a row reassigned to a different live `user_id` is detected even though the chain hash itself must stay verifiable after a legitimate erasure. `NULL` on every pre-migration row and whenever `user_id` is `NULL` (erasure nulls both together, see "Erasure" below). |
+| `audit_events.prev_hash` (0027) | text, nullable | The previous row's `hash` at write time (or a fixed genesis sentinel for the first hash-protected row), set by `rag_app.audit.record_event`. `NULL` on every row written before this migration — an honest "unprotected" marker, never a backfilled chain. |
+| `audit_events.hash` (0027) | text, nullable | `HMAC-SHA256(secret, domain_tag \|\| field(prev_hash) \|\| field(event_type) \|\| field(result) \|\| field(ip_hmac) \|\| field(target))`, where `field(x)` is a length-prefixed encoding — never a bare separator character, which would let a crafted field value be re-partitioned into an adjacent one while keeping the same stored hash — `target` is included for every event type EXCEPT the two `rag_app.erasure` legitimately pseudonymises (`login_failure`/`lockout`); `user_id`/`user_id_hmac` are never inputs (see the next row). `NULL` on every pre-migration row, same reasoning as `prev_hash`. |
+| `audit_events.user_id_hmac` (0027) | text, nullable | `HMAC-SHA256(secret, user_id)`, write-time only, same dedicated secret as `hash`/`prev_hash`. NOT a hash-chain input — checked independently (`rag_app.audit.user_id_hmac_problem`) so a row reassigned to a different live `user_id` is detected even though the chain hash itself must stay verifiable after a legitimate erasure. `NULL` on every pre-migration row and whenever `user_id` is `NULL` (erasure nulls both together, see "Erasure" below). |
 
 **Tamper-evidence, not tamper-prevention.** The existing DB-role `REVOKE UPDATE, DELETE`
 (0010, §6 above) stops the restricted application role from rewriting history; this hash
@@ -563,7 +563,7 @@ Deleting the NEWEST row(s) outright leaves no internal trace (nothing downstream
 them) — a known, documented limitation, not something this control claims to catch; see
 `docs/adr/adr_phase15_security_advanced.md`'s own account.
 
-**Grants (0026).** `prev_hash`/`hash` need no new grant — `secrag_app`'s existing
+**Grants (0027).** `prev_hash`/`hash` need no new grant — `secrag_app`'s existing
 table-level `INSERT` (0010) already covers them with no column-level restriction narrowing
 it, and they are never `UPDATE`d after insert. `user_id_hmac` is different: this migration
 runs `GRANT UPDATE (user_id_hmac) ON audit_events TO secrag_purger`, extending 0010's

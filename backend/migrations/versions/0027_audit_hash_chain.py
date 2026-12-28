@@ -1,13 +1,14 @@
 """audit_events.prev_hash/hash/user_id_hmac (expand): per-row keyed hash chain for
 tamper-evidence.
 
-Revision ID: 0026_audit_hash_chain
-Revises: 0025_conversation_model
+Revision ID: 0027_audit_hash_chain
+Revises: 0026_chunk_hidden_text
 Create Date: 2026-12-25
 
 Written against this worktree's head at the time this block started
-(0025_conversation_model); the merge script renumbers this onto `next`'s actual head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+(0025_conversation_model); renumbered onto `next`'s actual head (0026_chunk_hidden_text,
+landed by a sibling block first) during this block's own update-merge -- never renumbered
+by hand outside that process.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): three new, nullable text
 columns. Existing rows get NULL in all three -- an honest "this row predates tamper-evidence
@@ -44,8 +45,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0026_audit_hash_chain"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0027_audit_hash_chain"
+down_revision: str | None = "0026_chunk_hidden_text"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
