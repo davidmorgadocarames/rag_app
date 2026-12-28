@@ -3165,6 +3165,12 @@ main() {
 
   local needs_stack=0
   for name in "${steps[@]}"; do
+    # `--fast`'s own `security-suite` brings the stack up/down around just itself, below --
+    # never through this whole-run bracket. Every OTHER --fast step must still see a
+    # stopped port: `registry`'s quality probes (and anything else that opportunistically
+    # checks DATABASE_URL) take a real DB session whenever one is reachable, and only ever
+    # expect that to mean a seeded `--full`, never an empty, unseeded `--fast` database.
+    [ "$mode" = fast ] && [ "$name" = security-suite ] && continue
     case "$(step_field "$name" 2)" in
       db) [ "$needs_stack" = 0 ] && needs_stack=db ;;
       seed) needs_stack=seed ;;
@@ -3203,7 +3209,25 @@ main() {
       inconclusive=1
     fi
     [ "$inconclusive" -eq 1 ] && break
+    if [ "$mode" = fast ] && [ "$name" = security-suite ]; then
+      echo ""
+      echo "== gate project: up → migrate (budget ${STACK_BUDGET}s) =="
+      local sec_s0=$SECONDS
+      stack_up 0
+      [ -n "$STACK_ERROR" ] && echo "  FAIL: $STACK_ERROR"
+      if [ $((SECONDS - sec_s0)) -gt "$STACK_BUDGET" ]; then
+        echo "  FAIL: stack setup exceeded ${STACK_BUDGET}s"
+        STACK_ERROR="${STACK_ERROR:-stack setup over budget}"
+      fi
+      local sec_stack_status=PASS
+      [ -n "$STACK_ERROR" ] && { sec_stack_status=FAIL; fail=1; }
+      RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' stack "$sec_stack_status" "$((SECONDS - sec_s0))" "$STACK_BUDGET")")
+    fi
     run_step "$name"
+    if [ "$mode" = fast ] && [ "$name" = security-suite ]; then
+      stack_down
+      STACK_ERROR=""
+    fi
     if [ "$mode" = timing ]; then
       # shellcheck disable=SC2015 # test-only hook, not a real error-handling chain
       [ "$GATE_TIMING_TEST_STEP_DELAY" != 0 ] 2>/dev/null && sleep "$GATE_TIMING_TEST_STEP_DELAY"

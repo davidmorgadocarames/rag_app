@@ -851,6 +851,20 @@ def test_fast_mode_brings_up_the_gate_project_only_because_of_security_suite(
 
 
 @needs_tools
+def test_fast_mode_only_brings_the_stack_up_right_before_security_suite(tmp_path: Path) -> None:
+    """The stack bring-up is scoped to security-suite's own window, never the whole --fast
+    run: every earlier fast-tier step (docker-prod-static is the last one before it) must
+    finish BEFORE the stack section ever prints. A step like `registry`, which takes a real
+    DB session whenever one happens to be reachable, must never see a live-but-unseeded
+    database just because --fast now also runs security-suite."""
+    proc = _gate(_make_repo(tmp_path), "--fast")
+    stack_at = proc.stdout.index("== gate project: up")
+    last_other_step_at = proc.stdout.index("== docker-prod-static (budget 20s) ==")
+    security_suite_at = proc.stdout.index("== security-suite (budget 180s) ==")
+    assert last_other_step_at < stack_at < security_suite_at
+
+
+@needs_tools
 def test_security_suite_ignores_the_heavy_step_cache_even_with_cache_passed(
     tmp_path: Path,
 ) -> None:
