@@ -18,6 +18,15 @@ through :func:`is_mounted` -- see that module's docstring and ``docs/DORMANT_FEA
 controls are never dormant") -- used for the handful of routers/tasks that ARE the security
 baseline (auth, CSRF, rate limiting, audit...), never for ordinary product features.
 
+``rollout_feature_id`` binds a router to a ``rag_app.features.
+REGISTRY`` id: ``create_app``'s mount loop wraps every route of that router with
+``rag_app.rollout.require_rollout(rollout_feature_id)`` -- a 404 (never a 403) the moment
+that feature is not enabled for the caller. Never combinable with ``security_control=True``
+(:func:`register_router` raises immediately) -- a security control is never a rollout
+target in the first place (``rag_app.rollout.validate_rollout_target`` already refuses one
+at write time), so binding a rollout to one would only ever be a no-op dressed up as a
+switch, which is worse than no switch at all.
+
 Registration is deliberately **idempotent for an identical re-registration** (same
 ``feature_id``, same router/task object, same ``stage``/``security_control``) because
 ``create_app()``/the test suite call it many times per process (every test that calls
@@ -53,6 +62,7 @@ class RouterRegistration:
     router: APIRouter
     stage: Stage = "launched"
     security_control: bool = False
+    rollout_feature_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,25 +83,36 @@ def register_router(
     *,
     stage: Stage = "launched",
     security_control: bool = False,
+    rollout_feature_id: str | None = None,
 ) -> None:
     """Registers ``router`` under ``feature_id``. Mounted by
     ``create_app()``/:func:`mounted_routers` according to ``stage``/``security_control`` --
     see this module's and ``rag_app.stage``'s docstrings. Raises
     :class:`FeatureRegistrationConflict` if ``feature_id`` was already registered with a
-    DIFFERENT router/stage/security_control (a genuine id collision, not a re-import)."""
+    DIFFERENT router/stage/security_control/rollout_feature_id (a genuine id collision, not
+    a re-import), or if ``rollout_feature_id`` is given together with
+    ``security_control=True`` (a security control is never a rollout target)."""
+    if rollout_feature_id is not None and security_control:
+        raise FeatureRegistrationConflict(
+            f"router feature_id {feature_id!r}: security_control=True can never carry a"
+            " rollout_feature_id -- a security control is never a rollout target"
+        )
     for existing in _ROUTER_REGISTRATIONS:
         if existing.feature_id == feature_id:
             if (
                 existing.router is router
                 and existing.stage == stage
                 and existing.security_control == security_control
+                and existing.rollout_feature_id == rollout_feature_id
             ):
                 return  # idempotent re-registration (repeated create_app() calls in tests)
             raise FeatureRegistrationConflict(
                 f"router feature_id {feature_id!r} already registered with a different"
-                " router/stage/security_control"
+                " router/stage/security_control/rollout_feature_id"
             )
-    _ROUTER_REGISTRATIONS.append(RouterRegistration(feature_id, router, stage, security_control))
+    _ROUTER_REGISTRATIONS.append(
+        RouterRegistration(feature_id, router, stage, security_control, rollout_feature_id)
+    )
 
 
 def register_lifespan_task(

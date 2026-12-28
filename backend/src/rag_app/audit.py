@@ -86,6 +86,13 @@ EVENT_INVITE_REVOKED = "invite_revoked"
 # SAME atomic one-use token-consuming statement's caller, never on a mere status poll.
 EVENT_EXPORT_REQUESTED = "export_requested"
 EVENT_EXPORT_DOWNLOADED = "export_downloaded"
+# A chunk the hidden-text detector flagged at ingestion time was actually CITED in an answer
+# shown to a user -- the user-facing incident, kept separate from the detector's own
+# document-load telemetry (which never writes to this log, only to the ingestion/report-only
+# logs -- see ``rag_app.hidden_text``). Keyed by the ANSWERING user's own user_id (same split
+# as every other per-request event here); ``target`` is the cited chunk's own opaque
+# ``chunk_uid`` -- never the chunk's text.
+EVENT_HIDDEN_TEXT_DETECTED = "hidden_text_detected"
 # A canary leak, a blocked jailbreak attempt or an identity/capability override claim
 # already trigger a ``rag_app.alerts.record_security_event_safe`` e-mail (30-day dedup row)
 # -- these three ALSO get a permanent row here (90-day AUDIT_RETENTION_DAYS, same as every
@@ -121,6 +128,7 @@ EVENT_TYPES = frozenset(
         EVENT_INVITE_REVOKED,
         EVENT_EXPORT_REQUESTED,
         EVENT_EXPORT_DOWNLOADED,
+        EVENT_HIDDEN_TEXT_DETECTED,
         EVENT_CANARY_LEAK,
         EVENT_JAILBREAK_BLOCKED,
         EVENT_IDENTITY_OVERRIDE,
