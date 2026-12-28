@@ -159,6 +159,15 @@ class FeatureEntry:
     # itself can drift (an id added/removed from that list) without ever silently shipping an
     # empty capability line.
     user_capability: tuple[str, str] | None = None
+    # Opt-in, fail-closed -- a rollout row can target
+    # this id at all ONLY when ``switchable`` is ``True`` (``rag_app.rollout.
+    # validate_rollout_target`` refuses every other id outright, read side ignores a stale
+    # row on a non-switchable id too). Defaults to ``False`` so every EXISTING entry stays
+    # non-switchable with no change here -- a security/privacy/stack/admin/quality control
+    # never opts in (see ``test_rollout_never_switchable.py``'s pinned prefix/id contract);
+    # only a genuine, reviewed, PRODUCT feature (never shipped yet, as of this commit) would
+    # ever set this ``True``.
+    switchable: bool = False
 
 
 def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
@@ -335,6 +344,11 @@ def probe_llm_provider_configured() -> HealthProbeResult:
         if settings.azure_openai_endpoint and settings.azure_openai_deployment:
             return HealthProbeResult("ok", "configured: azure_openai")
         return HealthProbeResult("down", "azure OpenAI endpoint/deployment not set")
+    if settings.llm_provider == "fake":
+        # Test-only provider: `make_chat_client` already refuses it outside ENV=dev, so
+        # reporting it "ok" here never hides a real-provider outage in prod/stage -- it only
+        # ever fires in the same dev/e2e runs that chose it on purpose.
+        return HealthProbeResult("ok", "configured: fake (test-only, ENV=dev)")
     return HealthProbeResult("down", f"unknown LLM_PROVIDER '{settings.llm_provider}'")
 
 
@@ -2092,6 +2106,13 @@ def generate_feature_map(
         " erasure, a lab run) or only read it (`read-only`). Against a remote `--base-url`,"
         " `scripts/dev/verify.sh` refuses a `mutating` feature unless `--allow-remote-writes`"
         " is also passed; a `read-only` feature needs no flag."
+    )
+    lines.append(
+        "6. `FeatureEntry.switchable` (default `False`, not shown as its own column -- no"
+        " entry sets it `True` as of this commit) is the ONLY way a feature can ever be a"
+        " rollout target at all; a security/privacy/stack/admin/quality control never opts"
+        " in, by construction. See `docs/adr/adr_phase15_switches.md`'s"
+        ' "Rollout enforcement" section.'
     )
     lines.append("")
 

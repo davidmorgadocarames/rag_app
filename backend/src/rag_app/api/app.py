@@ -20,6 +20,7 @@ from rag_app.config import Settings, check_dev_only_flags, get_settings, validat
 from rag_app.db.session import make_engine
 from rag_app.keycheck import check_master_key_fingerprint
 from rag_app.logsafe import install_log_redaction
+from rag_app.rollout import require_rollout
 
 logger = logging.getLogger("rag_app.api.app")
 
@@ -261,7 +262,15 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # core routers keep their original, pre-registry mount order unchanged; a dormant/
     # retired feature's router is simply absent from this list (never 403 -- never mounted).
     for reg in feature_registry.mounted_routers(preview_all=preview_all):
-        app.include_router(reg.router)
+        # A router bound to a REGISTRY id via
+        # `rollout_feature_id` gets `require_rollout` attached HERE, at mount time -- every
+        # route of that router 404s (never 403, no existence leak) the moment the feature is
+        # not enabled for the caller. `register_router` already refuses this combined with
+        # `security_control=True`, so this never runs for a security control's own router.
+        extra_dependencies = (
+            [require_rollout(reg.rollout_feature_id)] if reg.rollout_feature_id else []
+        )
+        app.include_router(reg.router, dependencies=extra_dependencies)
 
     # T13.0.5: a consistent `tags=` on every route (not just the ones with an explicit
     # security dependency) — the `registry` gate step cross-checks every tag that shows up

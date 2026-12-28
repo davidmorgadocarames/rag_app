@@ -42,8 +42,8 @@
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
-#                                     backup-drill, docker-prod, the real --k8s steps) whose
-#                                     own declared fingerprint did not change since the last
+#                                     backup-drill, docker-prod, sandbox-image, the real --k8s
+#                                     steps) whose own declared fingerprint did not change since the last
 #                                     recorded PASS for this tree reuses that PASS ("PASS
 #                                     (reused from <sha>)") instead of running again; a FAIL
 #                                     is never reused (docker-prod-static, the fast-tier
@@ -228,6 +228,7 @@ workflow-lint    - 60
 schema-check     - 30
 adr-links        - 30
 private-names    - 30
+governance       - 30
 threat-catalogue - 30
 scenario-catalogue - 30
 registry         - 60
@@ -247,6 +248,7 @@ backup-drill     db 300
 erasure-scale    db 600
 latency          seed 900
 restart-check    docker 900
+sandbox-image    docker 300
 docker-prod      docker 900
 exam-env         seed 30
 eval             seed 1200
@@ -352,7 +354,11 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
 # by the fast tier's
 # own low cost, the same reason no other fast ("-") step is cacheable here.
-CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
+# sandbox-image is listed too: unlike docker-prod-static it is NOT path-filtered the way CI's
+# own `sandbox-image` job is, so every `--full` train pays its real docker build+boot cost
+# even when nothing under its fingerprint changed, exactly the cost `--cache` exists to avoid
+# for the other `docker`-marker steps above.
+CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod sandbox-image k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
   for n in $CACHE_STEPS; do [ "$n" = "$1" ] && return 0; done
@@ -609,6 +615,17 @@ step_adr-links() { need_venv && "$PY" -m rag_app.devtools.adr_links --root "$REP
 
 # DEBT-026: no public, tracked Markdown file names a private planning file.
 step_private-names() { need_venv && "$PY" -m rag_app.devtools.private_names --root "$REPO_ROOT"; }
+
+# scripts/github/test_apply_governance.py used to run only when someone happened to invoke
+# it by hand -- neither the gate nor CI ever ran it, so a regression there (e.g. a dropped
+# required check or bypass actor) protected nothing automatically. The pre-push hook's own
+# tests already live under backend/tests/ and are already covered by the `pytest`/`ci-parity`
+# steps above. Same "standalone pytest file, outside the backend/tests tree" shape as
+# step_backup-drill's test_s3_objlock.py call.
+step_governance() {
+  need_venv || return 1
+  "$VENV/bin/pytest" -p no:cacheprovider "$REPO_ROOT/scripts/github/test_apply_governance.py"
+}
 
 # T12.0.5: every THREAT_MODEL.md catalogue entry has a phase + test ID; mitigated entries
 # point at a test that exists.
@@ -1415,6 +1432,19 @@ step_restart-check() {
   return "${PIPESTATUS[0]}"
 }
 
+# Builds the code-fix sandbox image (deploy/k8s/sandbox/image/Dockerfile) and smoke-runs it
+# with the real Deployment shape (--network none, uid/gid 10001, tmpfs mounts read straight
+# from deploy/k8s/sandbox/deployment.yaml) -- own throwaway image/container, same `docker`
+# marker family as restart-check (not in --fast: a multi-stage build + container boot is too
+# heavy for that budget). CI's `sandbox-image` job runs the identical script, path-filtered.
+step_sandbox-image() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  need_venv || return 1
+  SMOKE_PYTHON="$PY" bash "$REPO_ROOT/deploy/k8s/sandbox/image/smoke_test.sh" 2>&1 | sed 's/^/  /'
+  return "${PIPESTATUS[0]}"
+}
+
 # The live half of the compose.prod.yml proof -- blue/green drain+rollback
 # against a deterministic fixture (test_blue_green.sh, never the real images) and a full
 # boot of the REAL compose.prod.yml behind TLS with non-root containers (verify_prod_boot.sh,
@@ -1761,11 +1791,15 @@ e2e_start_backend() {
   # `backend/tests/test_db.py` proves the production default is unchanged) give this one
   # process real headroom; Postgres' own default max_connections (100, not overridden by
   # compose.gate.yml) comfortably covers 20+25=45 from this single process.
+  # DEC-170 (e2e-fake-llm): chat runs on the deterministic test-only fake provider
+  # (rag_app.llm_fake; embeddings/retrieval stay real via OLLAMA_HOST) unless the caller sets
+  # E2E_LLM_PROVIDER -- step_e2e's @real-llm pass restarts this backend with "ollama".
   (cd "$REPO_ROOT/backend" && exec env \
       DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
       DATA_MASTER_KEY="$E2E_MASTER_KEY" CLIENT_IP_HMAC_KEYS="$E2E_CLIENT_IP_KEY" \
       FRONTEND_ORIGIN="http://localhost:$E2E_FRONTEND_PORT" OLLAMA_HOST="$OLLAMA_HOST" \
+      LLM_PROVIDER="${E2E_LLM_PROVIDER:-fake}" \
       DAILY_ANSWER_CAP=1000 SMTP_HOST=127.0.0.1 SMTP_PORT="$GATE_MAILPIT_SMTP_PORT" \
       PUBLIC_APP_URL="http://localhost:$E2E_FRONTEND_PORT" \
       ADMIN_LIVE_MODE=sse \
@@ -1919,12 +1953,14 @@ step_e2e() {
   # slow/503 "backend" (chat + login), incl. the negative control -- no extra env needed.
   # wakeup-slow.spec.ts (T13.11.6/DEBT-060, 13-J2): the OTHER cold-start shape -- a request
   # HELD (never refused) by `page.route()`, proving the purely-visual pending timer shows
-  # the same banner after ~3s with no Retry button, then the real (delayed, never faked)
-  # answer arrives exactly once; plus its own negative control.
+  # the same banner after ~3s with no Retry button, then the backend's real (delayed, never
+  # browser-faked) answer arrives exactly once -- since DEC-170 that answer's text comes from
+  # the fake chat provider (rag_app.llm_fake); plus its own negative control.
   # wakeup-pipeline.spec.ts (T13.12.6/T13.12.7, 13-J3b, DEBT-062): the real pipeline steps
   # INSIDE that same banner (chat only) -- same HOLD technique, asserting the step list's
-  # initial "Backend starting" state and its fully-done state once the real answer streams;
-  # plus its own negative control.
+  # initial "Backend starting" state and its fully-done state once the backend's answer
+  # (fake chat provider since DEC-170) streams; plus its own negative control.
+  # The @real-llm spec is NOT in this list: it runs in the second, real-model pass below.
   # not-found.spec.ts (T13.10.3/DEBT-057): the custom 404 page -- real HTTP 404 status, single
   # "Back to login" link, no path echo, /api/... negative control, phone width, no extra env.
   # plan-panel.spec.ts (T14.4.1-3, block 14-D2): the chat UI's visible-plan panel, through a
@@ -2009,6 +2045,22 @@ step_e2e() {
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
       e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts \
       e2e/model-picker.spec.ts)
+  local rc=$?
+
+  # DEC-170 (e2e-fake-llm): every spec above ran on the fake chat provider. The ONE
+  # @real-llm spec (frontend/e2e/real-llm.spec.ts, Playwright project "real-llm", 1 worker)
+  # runs now, alone, after restarting ONLY the backend on the real provider (same port and
+  # keys, so the running frontend/BFF is reused). Runs even when the pass above failed, so
+  # both results are always reported.
+  echo "  @real-llm pass: restarting the backend with LLM_PROVIDER=ollama"
+  kill "$E2E_BACKEND_PID" 2>/dev/null
+  wait "$E2E_BACKEND_PID" 2>/dev/null
+  mkdir -p "$GATE_STATE/e2e/real-llm"
+  E2E_LLM_PROVIDER=ollama e2e_start_backend "$GATE_STATE/e2e/real-llm" || return 1
+  (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
+    E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
+    npx playwright test --project real-llm --workers 1) || rc=1
+  return "$rc"
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
