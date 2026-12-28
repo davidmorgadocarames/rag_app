@@ -489,6 +489,18 @@ against in-cluster. None of these ever manage the k3d cluster's own lifecycle (b
 tear-down stays the operator's explicit, separate step, for RAM reasons when a concurrent
 block's `--full` needs the same Docker Desktop budget).
 
+**CNPG replica self-heal.** A repeated failover drill can leave one CNPG replica unable to
+resync with `pg_rewind` (seen live: its postgres container keeps restarting and its logs show
+pg_rewind's own "could not find common ancestor" failure) — left alone, that failure recurs
+across every later `--k8s` run, not just the drill that caused it, since `pg_rewind` can never
+repair it on its own. Both `deploy-local.sh`'s `CNPG_HEALTHY` wait and `k8s-chaos`'s pre-drill
+wait detect that specific signature (restart count **and** the log message — never just "a
+restart happened") on a non-primary pod and re-clone it (delete its pod + PVC, forcing CNPG to
+rebuild it from the primary) **once**; anything else — no diverged replica found, the signature
+matching the current primary instead, or the re-clone itself failing — fails closed exactly as
+before. The primary is identified only from the Cluster's own `status.currentPrimary` and is
+never a heal candidate, even if it happens to be the pod with the most restarts.
+
 **Pre-push `--k8s` scoping (T16.1.8; `^scripts/k8s/`/`^backend/tests/test_k8s_` added
 DEBT-083, block `gate-nodemods`).** `.githooks/pre-push` additionally requires a
 *recorded* `scripts/gate.sh --k8s` PASS (`.gate/k8s-pass`, exact pushed SHA, same evidence
