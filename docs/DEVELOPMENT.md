@@ -48,6 +48,19 @@ forces a full re-run; plain `scripts/gate.sh --full` is unchanged and still runs
 `restart-check`) in `--full`'s own step order, so the machine is still at its pre-`eval` load
 when either one measures wall-clock time.
 
+## `--fast` briefly brings the gate DB up for `security-suite`
+
+Every other `--fast` step is stack-free, but `security-suite` (`backend/tests/security/`,
+selected by `pytest -m security`) is now part of `--fast` too, with the gate DB brought up
+just for it and torn down again at the end of the run — the same `up → roles → migrate`
+sequence `--full` already does, minus the seed restore. This is deliberate: it is the exact
+selection CI's own "Security suite" step runs, so a security test that only passes by
+accident (an untested caller, a missing dependency override) now fails locally, before push,
+instead of only in CI. It needs a reachable Docker daemon and `psql` even for `--fast`, which
+was not true before; `scripts/gate.sh --list` always shows its real stack need (`db`), and it
+is deliberately excluded from the heavy-step cache below, so a `--cache` run never reuses an
+earlier PASS for it.
+
 ## The heavy-step cache (`--cache`)
 
 A handful of steps are expensive but only ever care about a small, declared set of files:

@@ -190,8 +190,10 @@ are a human/agent checklist.
   `security`; the second marker runs it as its own gate step/CI step, **never** inside
   `db-tests`/the "Pytest (DB tests …)" CI step too (a marker/path split keeps each test
   collected exactly once across `pytest`/`db-tests`/`security-suite` locally and across the
-  matching CI steps). Enforced by the gate step `security-suite` (needs the gate DB, in
-  `--full`, not `--fast`).
+  matching CI steps). Enforced by the gate step `security-suite` (needs the gate DB; part of
+  `--fast` too — the gate project comes up just for this one step and goes back down at the
+  end of the run — so a stale caller in an unreviewed security test fails locally before
+  push, the same selection as CI's own "Security suite" step).
 - **Phase 12a+ (security headers + CSP, T12.2.1/T12.2.2/T12.2.3)** — every frontend response
   carries HSTS (no `preload`), `X-Content-Type-Options`, `Referrer-Policy`,
   `Permissions-Policy` and a per-request nonce CSP; every API response carries
@@ -374,7 +376,7 @@ are a human/agent checklist.
 
 | Mode | When | What |
 |---|---|---|
-| `--fast` (default) | pre-push on phase branches | every step marked `-` below; no stack needed |
+| `--fast` (default) | pre-push on phase branches | every step marked `-` below, plus `security-suite` (`db`): the gate DB comes up just for that one step (CI's own "Security suite" selection, `pytest -m security`) and goes back down at the end of the run — every other step stays stack-free |
 | `--full` | the promotion candidate (the train tip), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above). The pre-push to `main` itself re-runs this unless the exact-SHA `secrag/gate-full` status is already verified for the pushed SHA; `main-ci` also requires that status |
 | `--only a,b` | closing a sub-phase, debugging, CI `cheap-checks` | just the named steps (the gate project is started only if one needs it). A missing tool **fails**, as in `--full` — a step that was asked for never passes without running |
 | `--make-seed` | once per alembic head, and whenever the corpus (`data/chunks/chunks.jsonl`) or the embedding model build (Ollama digest) changes | builds the git-ignored seed in the gate project, under **its own alembic head's directory** `.gate/seeds/<alembic_head>/seed.dump` (documents + chunks, embedded with Ollama); `seed.meta` alongside it records corpus hash, `embed_model` digest and `alembic_head`, and `eval`/`latency`/`e2e` fail on any mismatch. `.gate/` is shared across every worktree of the repo (F31, 2026-11-25): one seed PER HEAD means a branch on migration head A never sees — or clobbers — another worktree's seed for head B; the DB-up/migrate step always resolves the seed by its OWN current head, never a hardcoded path. A pre-F31 tree's legacy top-level `.gate/seed.dump`/`seed.meta` is still used as a fallback as long as its recorded `alembic_head` matches; `--make-seed` never writes there again |
@@ -402,7 +404,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | `pytest` | - | 300 s | `migrations-roundtrip` | gate DB | 180 s |
 | `private-names` | - | 30 s | `backup-drill` | gate DB | 300 s |
 | `threat-catalogue` | - | 30 s | `erasure-scale` | gate DB | 600 s |
-| `registry` | - | 60 s | `security-suite` | gate DB | 180 s |
+| `registry` | - | 60 s | `security-suite` * | gate DB | 180 s |
 | `manifests` | - | 90 s | `restart-check` | own throwaway projects | 900 s |
 | `parity` | - | 30 s | `latency` | gate DB + seed + Ollama | 900 s |
 | `workflow-lint` | - | 60 s | `e2e` | gate DB + seed + Ollama | 600 s |
@@ -410,6 +412,8 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
 | `docker-prod-static` | - | 20 s | `docker-prod` | own throwaway projects | 900 s |
+
+\* `security-suite` is the one `gate DB` step `--fast` also runs — see "Gate modes" above.
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -644,7 +648,11 @@ Postgres service (after `roles.sql`), and a DB test proves that a broken downgra
 by the second marker, so it is collected exactly once across the whole gate/CI run. 12a:
 session creation/rejection (unknown, idle-expired, absolute-expired, revoked) and rotation
 (T12.1.2); cookie + legacy Bearer auth, logout, erasure revoking every session (T12.1.3).
-Grows in 12a-C/12.2 (CSRF, the route walker) and 12b (roles, MFA).
+Grows in 12a-C/12.2 (CSRF, the route walker) and 12b (roles, MFA). Also part of `--fast`
+(the only `gate DB` step that is): the exact selection CI's own "Security suite" step runs
+(`pytest -m security`), so a test that only passes by accident runs, and can fail, before a
+push — not only in CI. The gate DB comes up just for this step and goes back down at the end
+of the run, same as `--full`; it needs a reachable Docker daemon and `psql` even in `--fast`.
 
 `backup-drill` (T11.2.10, `scripts/db/backup_drill.sh`): throwaway `secrag_drill_*`
 databases on the gate server and throwaway `age` keys (never the real backup key) —

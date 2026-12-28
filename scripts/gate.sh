@@ -2,8 +2,11 @@
 # Phase gate: enforce the project's Definition of Done (docs/DEFINITION_OF_DONE.md).
 # Non-zero exit == blocked. Modes (the project plan §1 rule 4, T11.0.5):
 #
-#   scripts/gate.sh [--fast]          fast steps only, no stack needed (default; pre-push
-#                                     on phase branches)
+#   scripts/gate.sh [--fast]          fast steps only (default; pre-push on phase branches).
+#                                     Brings the gate DB up just long enough to run
+#                                     `security-suite` (the same `pytest -m security` CI
+#                                     runs), then tears it down -- every other step in this
+#                                     mode stays stack-free
 #   scripts/gate.sh --full            fast + stack steps, in the isolated gate project
 #                                     (compose.gate.yml): up → seed → steps → down -v.
 #                                     A missing tool or an unreachable stack FAILS.
@@ -65,7 +68,9 @@
 #
 # Every step runs in its own process under `timeout <budget>`; exceeding the budget fails.
 # Native steps always see the GATE's DATABASE_URL / OLLAMA_HOST (exported below), never the
-# development database: in --fast the DB URL points at the (stopped) gate port (GATE_DB_PORT, default 15432).
+# development database: the DB URL points at GATE_DB_PORT (default 15432) -- stopped for
+# every --fast step except `security-suite`, which brings it up for itself (see
+# resolve_steps_for_mode's `fast` case and the needs_stack dispatch below).
 #
 # Paths: REPO_ROOT is the tree being checked (a temporary worktree at the pushed SHA when
 # run by .githooks/pre-push); MAIN_ROOT is the main working tree, which provides the
@@ -296,7 +301,14 @@ is_timing_step() {
 resolve_steps_for_mode() {
   local mode="$1" exclude="${2:-0}" cache="${3:-0}" steps=() s
   case "$mode" in
-    fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
+    fast)
+      mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE")
+      # `security-suite` is the one `db`-tier step --fast also runs: it is CI's own
+      # "Security suite" step (`pytest -m security`), so a stale caller in an unreviewed
+      # security test fails locally, before push, instead of only in CI. Every OTHER
+      # `db`/`seed` step (db-tests, eval, ...) stays --full/--only only.
+      steps+=("security-suite")
+      ;;
     full | final)
       mapfile -t steps < <(step_names)
       if [ "$exclude" -eq 1 ] 2>/dev/null; then
@@ -352,7 +364,10 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # heavy `docker`/`db`/`seed` steps. docker-prod-static (the fast-tier, pure-YAML-parsing
 # companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
 # by the fast tier's
-# own low cost, the same reason no other fast ("-") step is cacheable here.
+# own low cost, the same reason no other fast ("-") step is cacheable here. `security-suite`
+# is ALSO deliberately absent even though --fast now runs it (see resolve_steps_for_mode):
+# its whole point is to catch a stale caller in a security test before every push, so a
+# reused PASS from an earlier tree state would defeat it -- it always runs for real.
 CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
@@ -1094,7 +1109,10 @@ step_db-tests() {
 
 # T12.1.0: backend/tests/security/ — sessions, cookie auth (12a), later CSRF/route-walker
 # (12.1/12.2), roles/MFA (12b). Needs the gate DB like db-tests; kept as its own step so a red
-# security test is never buried among the much larger db-tests run.
+# security test is never buried among the much larger db-tests run. The ONE `db`-tier step
+# --fast also runs (resolve_steps_for_mode): the exact selection CI's own "Security suite"
+# step runs (`pytest -m security`), so a security test that only works by accident (an
+# untested caller, a missing dependency override) fails locally before push, not only in CI.
 step_security-suite() {
   need_venv || return 1
   (cd backend && SECRAG_REQUIRE_DB_TESTS=1 "$VENV/bin/pytest" -m security -p no:cacheprovider -rs)

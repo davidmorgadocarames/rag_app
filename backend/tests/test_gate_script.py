@@ -807,6 +807,76 @@ def test_docker_prod_is_absent_from_fasts_resolved_list_present_in_fulls(
     assert "docker-prod" in full_steps
 
 
+# --- security-suite in --fast ------------------------------------------------------------
+
+
+@needs_tools
+def test_security_suite_is_resolved_in_both_fast_and_full(tmp_path: Path) -> None:
+    """security-suite (CI's own `pytest -m security`) must be part of --fast's own resolved
+    step list, not just --full/--only -- the whole point is catching a regression before
+    push, not only in the next --full or CI run."""
+    repo = _make_repo(tmp_path)
+    fast = _gate(repo, "--resolve-steps", "fast")
+    assert fast.returncode == 0, fast.stdout
+    assert "security-suite" in fast.stdout.split()
+
+    full = _gate(repo, "--resolve-steps", "full")
+    assert full.returncode == 0, full.stdout
+    assert "security-suite" in full.stdout.split()
+
+
+@needs_tools
+def test_security_suite_keeps_its_db_marker_and_budget_in_list(tmp_path: Path) -> None:
+    """Being added to --fast must never change security-suite's own STEP_TABLE row -- it
+    still needs the gate DB (unlike every genuinely stack-free "-" step) and keeps its
+    existing time budget."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    line = next(line for line in proc.stdout.splitlines() if line.split()[:1] == ["security-suite"])
+    assert line.split()[1] == "db"
+    assert line.split()[2] == "180"
+
+
+@needs_tools
+def test_fast_mode_brings_up_the_gate_project_only_because_of_security_suite(
+    tmp_path: Path,
+) -> None:
+    """Before this change, --fast never printed the stack-bring-up section at all (every one
+    of its steps was stack-free). Proven against a repo with no compose.gate.yml at all --
+    the section header and the step's own header must still appear; whether the stack
+    attempt itself succeeds depends on a real Docker daemon, which this test does not need."""
+    proc = _gate(_make_repo(tmp_path), "--fast")
+    assert "== gate project: up" in proc.stdout
+    assert "== security-suite (budget 180s) ==" in proc.stdout
+
+
+@needs_tools
+def test_security_suite_ignores_the_heavy_step_cache_even_with_cache_passed(
+    tmp_path: Path,
+) -> None:
+    """security-suite is deliberately absent from CACHE_STEPS (see that list's own comment):
+    reusing an earlier PASS would defeat the step's whole purpose, which is to catch a
+    regression on every run, including a cached --fast. Proven with the stack stubbed (no
+    real DB needed): two identical --cache runs both execute the stub for real."""
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-suite() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-suite")
+    venv = _fake_venv(tmp_path)
+    env = {"GATE_CACHE_PY": "python3", "GATE_VENV": str(venv)}
+
+    first = _gate(repo, "--only", "security-suite", "--cache", **env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "STUB-RAN" in first.stdout
+    assert "reused from" not in first.stdout
+
+    second = _gate(repo, "--only", "security-suite", "--cache", **env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "STUB-RAN" in second.stdout  # ran for real again
+    assert "reused from" not in second.stdout
+
+
 @needs_tools
 def test_only_docker_prod_static_and_docker_prod_are_known_steps(tmp_path: Path) -> None:
     """Both new step names must be real, dispatchable `--only` targets, the same way every
@@ -2156,6 +2226,29 @@ def test_ci_pins_the_same_shellcheck_as_the_local_installer() -> None:
     assert "sha256sum -c -" in pin["run"] and "GITHUB_PATH" in pin["run"]
     gate = next(i for i, s in enumerate(steps) if "gate.sh --only" in s.get("run", ""))
     assert steps.index(pin) < gate
+
+
+def test_gate_security_suite_selection_matches_cis_own_security_suite_step() -> None:
+    """A gate step that selects fewer tests than CI's own step would let a security test pass
+    locally and fail only in CI (the exact gap two earlier blocks hit: a test calling
+    `/account/mfa/enroll` without `current_password` passed a local --fast that never ran it
+    at all, then failed CI's "Security suite" step). Both must run the identical
+    `pytest -m security` marker expression, with no extra `-k`/path filter narrowing it."""
+    import yaml
+
+    ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = ci["jobs"]["backend"]["steps"]
+    ci_step = next(s for s in steps if s.get("name", "").startswith("Security suite"))
+    assert ci_step["run"].strip() == "pytest -rs -m security"
+
+    gate_src = GATE.read_text(encoding="utf-8")
+    body = re.search(r"step_security-suite\(\) \{(.*?)\n\}", gate_src, re.S)
+    assert body is not None, "step_security-suite() not found in gate.sh"
+    assert re.search(r"pytest['\"]?\s+-m security\b", body.group(1)), body.group(1)
+    assert "-k " not in body.group(1) and "tests/security/" not in body.group(1), (
+        "the gate step must select by the `security` marker alone, exactly like CI, "
+        "never narrow it to a sub-path"
+    )
 
 
 def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
