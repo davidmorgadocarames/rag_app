@@ -86,6 +86,13 @@ EVENT_INVITE_REVOKED = "invite_revoked"
 # SAME atomic one-use token-consuming statement's caller, never on a mere status poll.
 EVENT_EXPORT_REQUESTED = "export_requested"
 EVENT_EXPORT_DOWNLOADED = "export_downloaded"
+# A chunk the hidden-text detector flagged at ingestion time was actually CITED in an answer
+# shown to a user -- the user-facing incident, kept separate from the detector's own
+# document-load telemetry (which never writes to this log, only to the ingestion/report-only
+# logs -- see ``rag_app.hidden_text``). Keyed by the ANSWERING user's own user_id (same split
+# as every other per-request event here); ``target`` is the cited chunk's own opaque
+# ``chunk_uid`` -- never the chunk's text.
+EVENT_HIDDEN_TEXT_DETECTED = "hidden_text_detected"
 # A canary leak, a blocked jailbreak attempt or an identity/capability override claim
 # already trigger a ``rag_app.alerts.record_security_event_safe`` e-mail (30-day dedup row)
 # -- these three ALSO get a permanent row here (90-day AUDIT_RETENTION_DAYS, same as every
@@ -121,6 +128,7 @@ EVENT_TYPES = frozenset(
         EVENT_INVITE_REVOKED,
         EVENT_EXPORT_REQUESTED,
         EVENT_EXPORT_DOWNLOADED,
+        EVENT_HIDDEN_TEXT_DETECTED,
         EVENT_CANARY_LEAK,
         EVENT_JAILBREAK_BLOCKED,
         EVENT_IDENTITY_OVERRIDE,
@@ -140,6 +148,44 @@ ANOMALY_EVENT_TYPES = frozenset(
         EVENT_CSP_REPORT,
         EVENT_NEW_ACCOUNT_CAP_HIT,
     }
+)
+
+# Admin-action telemetry (soft dashboard signal, never a hard block on an admin):
+# ``EVENT_ADMIN_ACTION`` is one coarse event type covering every ``record_admin_action`` call
+# (``rag_app.admin_audit``), including harmless ones (``create_invite``, ``defence_lab_run``,
+# a non-accounts ``switch_set``). Counting the whole type would treat ordinary admin traffic
+# as anomalous, so the dashboard filters on the ACTION string this frozenset names instead of
+# adding ``EVENT_ADMIN_ACTION`` itself to ``ANOMALY_EVENT_TYPES``. Kept here (single source of
+# truth, same discipline as ``ANOMALY_EVENT_TYPES`` above) as the exact, explicit vocabulary of
+# destructive actions: erasing a user, blocking an IP, suspending a user and switching off a
+# feature via the request-log action route (``rag_app.api.admin_requests``) and the direct
+# erase-user route (``rag_app.api.admin``) -- each is stored as the literal action string, with
+# ``admin_audit.record_admin_action``'s own ``f"{action}:{target}"`` convention appending the
+# opaque target id after a colon, so a consumer matches on a ``"<action>:"`` prefix, never an
+# exact string.
+ADMIN_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        "erase_user",
+        "request_action:suspend_user",
+        "request_action:block_ip",
+        "request_action:switch_off_feature",
+    }
+)
+
+# The generic ``/admin/switches`` set route (``rag_app.api.admin_switches``) can engage the
+# EXACT SAME switches the request-log action route does (``accounts:suspend_user:<id>``,
+# ``accounts:block_ip:<ip_hmac>``, a ``rollout:<feature_id>`` turned off) through a different
+# action string ("switch_set", audited as ``target=f"switch_set:{switch_id}"``,
+# ``result=<mode>``) -- without this, an admin could evade the signal above by using the
+# generic path for the same destructive effect. Each pair names the switch id's own prefix
+# (``rag_app.switches.store.accounts_suspend_user_id``/``accounts_block_ip_id``/
+# ``rollout_id``) and the MODE that actually engages it (turning a switch "on" engages a
+# suspend/block; turning a rollout switch "off" is what disables a feature -- the opposite
+# mode on either kind is the harmless, non-destructive direction and must not count).
+ADMIN_DESTRUCTIVE_SWITCH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("accounts:suspend_user:", "on"),
+    ("accounts:block_ip:", "on"),
+    ("rollout:", "off"),
 )
 
 

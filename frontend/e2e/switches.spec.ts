@@ -3,9 +3,18 @@
 // E2E_SWITCHES_ADMIN_EMAIL, never shared with another spec's own real MFA enrolment, same
 // DEBT-051/DEC-041 reasoning as every other admin spec), enrol + step up MFA for real through
 // the UI, then set/clear a real emergency switch, read the backend's own honest `enforced`
-// flag for a wired (chat) vs. not-yet-wired (agent_tools) category, set a rollout for a real
-// launched feature id, and see the change land in the switch-only audit trail -- all against
-// the real backend, no mocked routes.
+// flag for a wired (chat) vs. not-yet-wired (agent_tools) category, and see the change land
+// in the switch-only audit trail -- all against the real backend, no mocked routes.
+//
+// `rollout:admin-api` (used by this spec previously) is no longer a valid rollout target at
+// all -- `admin-api` is never `switchable` (a real, pinned contract, see `backend/tests/
+// test_rollout_never_switchable.py`), so it no longer appears in the Feature dropdown and a
+// direct write for it is refused (422). This spec now proves exactly that refusal instead
+// of a happy-path rollout write -- no REAL launched feature is switchable today (see that
+// same test file), so there is no real id left to drive a positive rollout round trip
+// through THIS admin UI; that positive path is proven at the backend (`backend/tests/
+// test_rollout_enforce.py`'s injected fixture router) and at the unit level
+// (`frontend/lib/adminSwitches.test.ts`'s `enforcedLabel` coverage) instead.
 //
 // T15.14.2 fix round 2 (idle e2e: 10 failed/33 passed on eaaf4ff, gate-15-switches-fe-e2e-
 // idle2.log): this test used to engage `chat:pause_all` -- a GLOBAL switch that refuses
@@ -61,39 +70,21 @@ async function clearSwitchIfPresent(page: Page, switchId: string): Promise<void>
   }
 }
 
-// T15.14.2 fix round 4 (DA-15-switches-fe-2): `rollout:admin-api` is a REAL launched
-// production feature id, not a throwaway (unlike CHAT_SWITCH_ID/TOOLS_SWITCH_ID above) --
-// `GET /me/features` (rag_app/api/me_features.py) is a real consumer of its mode. The
-// RolloutForm has no "clear"/"reset" control in the UI today (nothing to click), so this
-// DELETEs the switch record directly through the real BFF route
-// (`DELETE /admin/switches/{id}`, same route `adminClearSwitch` in lib/api.ts calls) with
-// the session's own CSRF cookie -- same global-state-leak pattern root cause B already fixed
-// for the chat switch (file header, fix round 2), applied here with a direct API call
-// because there is no UI path to reset a rollout record.
+// `admin-api` is never `switchable` -- the panel never
+// offers it in the Feature dropdown, and a direct write for it is refused (422). The CSRF
+// cookie is read directly (no UI control exists for "write a refused rollout", by design)
+// the same way root cause B's own cookie-reading fix already did for the chat switch (file
+// header, fix round 2).
 const CSRF_COOKIE_NAME = "__Host-secrag_csrf"; // must stay in sync with lib/api.ts
-const ROLLOUT_SWITCH_ID = "rollout:admin-api";
 
-/** Best-effort teardown: DELETEs `switchId` through the real BFF route if a CSRF cookie is
- * present, swallowing its own errors -- same contract as clearSwitchIfPresent above. */
-async function resetRolloutSwitch(page: Page, switchId: string): Promise<void> {
-  try {
-    const cookies = await page.context().cookies();
-    const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
-    if (!csrf) return;
-    await page.request.delete(`/api/admin/switches/${encodeURIComponent(switchId)}`, {
-      headers: { "X-CSRF-Token": csrf },
-    });
-  } catch {
-    // Best-effort only -- see clearSwitchIfPresent's own comment.
-  }
-}
-
-test("an admin sets and clears emergency switches, sees honest enforcement + rollout + the audit trail", async ({
+test("an admin sets and clears emergency switches, sees honest enforcement + a refused security-control rollout + the audit trail", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): un-enrolled on purpose (its own real
+  // first-time enrolment below), so the forced-login gate lands it on /account/security.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await expect(page).toHaveURL(/\/account\/security$/);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await page.getByTestId("admin-nav-switches").click();
@@ -136,17 +127,27 @@ test("an admin sets and clears emergency switches, sees honest enforcement + rol
       fullPage: true,
     });
 
-    // Rollout: launched feature ids only, offered by the backend itself
-    // (rollout_eligible_feature_ids) -- admin-api is always launched + never dev_only.
+    // Rollout: only a SWITCHABLE, launched feature id is ever offered
+    // (rollout_eligible_feature_ids) -- `admin-api` (a security control) never appears in
+    // the dropdown.
     const rolloutForm = page.getByTestId("rollout-set-form");
-    await rolloutForm.getByLabel("Feature").selectOption("admin-api");
-    await rolloutForm.getByLabel("Mode").selectOption("percentage");
-    await rolloutForm.getByLabel("Percentage").fill("40");
-    await rolloutForm.getByRole("button", { name: "Set rollout" }).click();
-    await expect(page.getByTestId("rollout-current-list")).toContainText(
-      "admin-api: percentage (40%)",
-    );
-    await page.screenshot({ path: "test-results/switches-screens/04-rollout.png", fullPage: true });
+    const featureOptionTexts = await rolloutForm.getByLabel("Feature").locator("option").allTextContents();
+    expect(featureOptionTexts.join(" | ")).not.toContain("admin-api");
+    await page.screenshot({
+      path: "test-results/switches-screens/04-rollout-no-security-control.png",
+      fullPage: true,
+    });
+
+    // Even a direct API write (bypassing the dropdown's own filtering entirely) is refused
+    // -- the panel honestly offering nothing is backed by a real, server-side refusal, not
+    // merely a UI omission.
+    const cookies = await page.context().cookies();
+    const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+    const refused = await page.request.post("/api/admin/switches", {
+      headers: { "X-CSRF-Token": csrf ?? "" },
+      data: { switch_id: "rollout:admin-api", category: "rollout", mode: "off" },
+    });
+    expect(refused.status()).toBe(422);
 
     // The audit trail view: both switch_set mutations above are real admin_actions rows,
     // never a mocked response -- the switch-only filter must show them (and the panel's own
@@ -184,6 +185,5 @@ test("an admin sets and clears emergency switches, sees honest enforcement + rol
     // gate run's other specs.
     await clearSwitchIfPresent(page, CHAT_SWITCH_ID);
     await clearSwitchIfPresent(page, TOOLS_SWITCH_ID);
-    await resetRolloutSwitch(page, ROLLOUT_SWITCH_ID);
   }
 });

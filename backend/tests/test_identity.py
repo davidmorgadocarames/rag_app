@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import time
 
 import pytest
 
@@ -215,6 +216,117 @@ def test_disabling_a_newly_added_registry_capability_removes_only_its_own_senten
     after = identity.capabilities_reply("en")
     assert "follow-up" not in after
     assert "citations" in after  # every other live capability stays listed
+
+
+# --- rollout-gated capabilities: fail-SAFE on anything the cache cannot vouch for -----------
+#
+# No real REGISTRY entry is `switchable` today (see
+# `backend/tests/test_rollout_never_switchable.py`) -- every test below patches a COPY of a
+# real, `user_capability`-carrying entry (`rag-chitchat`) to `switchable=True`, then drives
+# `rag_app.rollout`'s own process-wide cache directly (the same dict `refresh_rollout_cache`
+# itself writes) to exercise `_feature_is_active`'s rollout-aware branch without a real
+# switchable feature or a live DB.
+
+_SWITCHABLE_FIXTURE_ID = "rag-chitchat"
+_SWITCHABLE_FIXTURE_SENTENCE = "chat casually"
+
+
+def _patch_switchable_fixture(monkeypatch: pytest.MonkeyPatch) -> str:
+    patched = tuple(
+        dataclasses.replace(entry, switchable=True) if entry.id == _SWITCHABLE_FIXTURE_ID else entry
+        for entry in features.REGISTRY
+    )
+    monkeypatch.setattr(features, "REGISTRY", patched)
+    return _SWITCHABLE_FIXTURE_ID
+
+
+def test_switchable_capability_sentence_absent_when_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    feature_id = _patch_switchable_fixture(monkeypatch)
+    from rag_app import rollout
+
+    monkeypatch.setitem(rollout._rollout_cache, feature_id, ("off", None, (), time.monotonic()))
+    assert _SWITCHABLE_FIXTURE_SENTENCE not in identity.capabilities_reply("en")
+
+
+def test_switchable_capability_sentence_present_when_freshly_cached_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flip side -- a fresh ``"on"`` cache entry DOES advertise it, proving the fixture
+    (and the fail-safe tests below) are not simply always-false."""
+    feature_id = _patch_switchable_fixture(monkeypatch)
+    from rag_app import rollout
+
+    monkeypatch.setitem(rollout._rollout_cache, feature_id, ("on", None, (), time.monotonic()))
+    assert _SWITCHABLE_FIXTURE_SENTENCE in identity.capabilities_reply("en")
+
+
+def test_switchable_capability_sentence_absent_when_never_refreshed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA review (fixed): the previous version defaulted an id this process never refreshed
+    to ``"on"`` -- a replica could then advertise a since-switched-off feature forever. No
+    cache entry at all must now read as NOT advertised, same as ``"off"``."""
+    feature_id = _patch_switchable_fixture(monkeypatch)
+    from rag_app import rollout
+
+    monkeypatch.delitem(rollout._rollout_cache, feature_id, raising=False)
+    assert _SWITCHABLE_FIXTURE_SENTENCE not in identity.capabilities_reply("en")
+
+
+def test_switchable_capability_sentence_ttl_expiry_then_picks_up_the_next_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh ``"on"`` entry advertises; once its own fetch is older than
+    ``ROLLOUT_CACHE_TTL_SECONDS`` it fails safe (not advertised) even though the LAST KNOWN
+    value was ``"on"`` -- no unbounded staleness. The MOMENT a session-bearing caller
+    refreshes it again (simulated here the same way ``refresh_rollout_cache`` itself would
+    leave the cache), the new value is picked up immediately."""
+    feature_id = _patch_switchable_fixture(monkeypatch)
+    from rag_app import rollout
+
+    monkeypatch.setitem(rollout._rollout_cache, feature_id, ("on", None, (), time.monotonic()))
+    assert _SWITCHABLE_FIXTURE_SENTENCE in identity.capabilities_reply("en")
+
+    stale_fetched_at = time.monotonic() - rollout.ROLLOUT_CACHE_TTL_SECONDS - 1
+    monkeypatch.setitem(rollout._rollout_cache, feature_id, ("on", None, (), stale_fetched_at))
+    assert _SWITCHABLE_FIXTURE_SENTENCE not in identity.capabilities_reply("en")
+
+    monkeypatch.setitem(rollout._rollout_cache, feature_id, ("on", None, (), time.monotonic()))
+    assert _SWITCHABLE_FIXTURE_SENTENCE in identity.capabilities_reply("en")
+
+
+def test_switchable_capability_sentence_absent_after_a_failed_refresh_db_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``refresh_rollout_cache``'s own fail-safe (a DB error is logged and swallowed, the
+    cache is left exactly as it was) must never surface as "on" here -- a feature this
+    process could never successfully confirm is never advertised."""
+    feature_id = _patch_switchable_fixture(monkeypatch)
+    from rag_app import rollout
+    from rag_app.switches import store as switches_store
+
+    monkeypatch.delitem(rollout._rollout_cache, feature_id, raising=False)
+
+    def _boom(session: object, switch_id: str) -> None:
+        raise RuntimeError("db unreachable")
+
+    monkeypatch.setattr(switches_store, "get_switch", _boom)
+    rollout.refresh_rollout_cache(object(), feature_id)  # best-effort: swallows the error
+    assert feature_id not in rollout._rollout_cache
+    assert _SWITCHABLE_FIXTURE_SENTENCE not in identity.capabilities_reply("en")
+
+
+def test_non_switchable_capability_sentence_always_advertised_regardless_of_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-switchable control (every entry's own default) never even looks at the rollout
+    cache -- an empty/stale cache for every id must never suppress it."""
+    from rag_app import rollout
+
+    rollout.reset_rollout_cache_for_tests()
+    assert "citations" in identity.capabilities_reply("en")  # rag-hybrid-retrieval
 
 
 # --- The fast-path wiring: classify_identity_question_with_language ------------------------

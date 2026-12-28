@@ -253,6 +253,81 @@ jobs:
       - name: Image size (informational; ADR records a local before/after)
         run: docker images secrag-backend:ci --format "{{.Size}}"
 
+  # Code-fix sandbox image: deploy/k8s/sandbox/image/Dockerfile went unbuildable in `next`
+  # for days, unnoticed, because no CI job ever built it -- this job closes that gap. Path-filtered (own first step below, a plain `git diff`, no extra
+  # action): a multi-stage image build + container boot is not a cheap check, so it only
+  # runs when the image's own inputs actually changed. Builds through buildx with the GHA
+  # cache (same `backend-image` discipline above), then hands the already-built image to
+  # deploy/k8s/sandbox/image/smoke_test.sh (SANDBOX_SKIP_BUILD=1 -- this job's own build
+  # step already did it, for the cache), which boots it with the REAL Deployment shape
+  # (--network none, non-root uid/gid, the two tmpfs mounts read straight from
+  # deploy/k8s/sandbox/deployment.yaml) and calls /v1/analyse with 4 fixtures (SQLi, XSS,
+  # clean, malformed), asserting the exact findings shape -- the same script a developer
+  # runs locally via `scripts/gate.sh --only sandbox-image`.
+  sandbox-image:
+    name: Sandbox image (build, real-shape smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Did the sandbox image's own inputs change?
+        id: paths
+        env:
+          # Passed through env: rather than interpolated directly into run:. All three are
+          # GitHub-controlled SHAs/enum values here, never attacker-shaped text, but this
+          # workflow's own blanket rule treats every github.event.*/event_name context the
+          # same way regardless of this step's own lower risk.
+          GH_EVENT_NAME: ${{ github.event_name }}
+          GH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$GH_EVENT_NAME" = "pull_request" ]; then
+            base="$GH_BASE_SHA"
+          else
+            base="$GH_BEFORE_SHA"
+          fi
+          changed=true
+          if [ -n "$base" ] && git cat-file -e "$base" 2>/dev/null; then
+            if git diff --quiet "$base" "${{ github.sha }}" -- \
+                deploy/k8s/sandbox/image backend/src/rag_app/codefix/sandbox_service.py; then
+              changed=false
+            fi
+          fi
+          # No usable base (first push on a new branch, a force-push -- $base empty or not a
+          # known commit) never silently skips: $changed stays "true".
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "sandbox image inputs changed: $changed"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        if: steps.paths.outputs.changed == 'true'
+      - name: Build deploy/k8s/sandbox/image/Dockerfile
+        if: steps.paths.outputs.changed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: deploy/k8s/sandbox/image/Dockerfile
+          tags: secrag-sandbox:ci
+          load: true
+          cache-from: type=gha,scope=sandbox-image
+          cache-to: type=gha,mode=max,scope=sandbox-image
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: steps.paths.outputs.changed == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (smoke_test.sh reads deploy/k8s/sandbox/deployment.yaml)
+        if: steps.paths.outputs.changed == 'true'
+        run: pip install "$(grep -E '^PyYAML==' backend/requirements.txt)"
+      - name: Smoke-run the sandbox image (real Deployment shape, --network none, 4 fixtures)
+        if: steps.paths.outputs.changed == 'true'
+        env:
+          SANDBOX_IMAGE_TAG: secrag-sandbox:ci
+          SANDBOX_SKIP_BUILD: "1"
+        run: bash deploy/k8s/sandbox/image/smoke_test.sh
+      - name: Image size (informational)
+        if: steps.paths.outputs.changed == 'true'
+        run: docker images secrag-sandbox:ci --format "{{.Size}}"
+
   # Custom Ollama image (T11.4.3): `bge-m3` baked in at build time (fixes the Azure
   # `secrag-ollama` ephemeral-storage loss — ADR phase 11, runbook gotcha 4). T11.6b.6b
   # (block H) made the final stage slim: `ubuntu:24.04` pinned by digest (the exact base
@@ -590,3 +665,42 @@ jobs:
         env:
           GATE_VENV: ${{ github.workspace }}/backend/.venv
         run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard,docker-prod-static
+      # The vendored CRD schema strict-mode tests (backend/tests/test_gate_script.py) only
+      # exercise the real kubeconform binary when it is on PATH -- the "Backend" job's own
+      # pytest run has no k8s toolchain installed, so those tests skip there. This job
+      # already installs kustomize/kubeconform/kube-linter above, so run them here for real.
+      # Fails closed: a plain pytest run here would exit 0 even if every one of these tests
+      # were silently skipped (e.g. kubeconform missing from PATH by some future mistake,
+      # or the -k filter matching nothing after a rename) -- pytest treats "0 failed, N
+      # skipped" and "no tests collected" as success. Capture the summary line and reject
+      # both of those shapes explicitly; require at least one test to have actually passed.
+      - name: pytest (vendored CRD schema strict-mode tests, needs kubeconform)
+        run: |
+          set -o pipefail
+          backend/.venv/bin/python -m pytest backend/tests/test_gate_script.py -k vendored_crd_schema -v \
+            | tee /tmp/vendored_crd_schema_pytest.log
+          if grep -qE '[1-9][0-9]* skipped' /tmp/vendored_crd_schema_pytest.log; then
+            echo "vendored CRD schema tests were skipped -- kubeconform must be on PATH in this job" >&2
+            exit 1
+          fi
+          grep -qE '[1-9][0-9]* passed' /tmp/vendored_crd_schema_pytest.log || {
+            echo "no vendored CRD schema tests passed -- check the -k filter still matches" >&2
+            exit 1
+          }
+      # The kustomize-rendered overlay Job/CronJob deadline tests in
+      # backend/tests/test_k8s_manifests.py (the *_in_every_overlay_* tests) SKIP whenever
+      # `kustomize` is not on PATH -- true for the plain "Backend" pytest job above, which
+      # never installs it -- so without this step they never ran anywhere with a server-side
+      # signal. kustomize is already on PATH here (install step above). pytest itself exits 0
+      # even when every selected test is skipped, so this step greps the summary line and
+      # fails closed if anything was skipped or nothing was selected, same pattern the
+      # `manifests` gate step above already uses to avoid a silent no-op.
+      - name: pytest (kustomize-rendered overlay deadline guard, must not skip)
+        run: |
+          set -o pipefail
+          backend/.venv/bin/pytest -rs backend/tests/test_k8s_manifests.py -k in_every_overlay | tee /tmp/overlay-deadline-pytest.log
+          if grep -qE '[1-9][0-9]* skipped' /tmp/overlay-deadline-pytest.log; then
+            echo "::error::overlay deadline tests were skipped in CI -- kustomize must be on PATH"
+            exit 1
+          fi
+          grep -qE '[1-9][0-9]* passed' /tmp/overlay-deadline-pytest.log

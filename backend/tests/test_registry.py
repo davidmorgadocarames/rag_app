@@ -30,7 +30,16 @@ def _clean_registry():
     registry.reset_registry_for_tests()
     for reg in before_routers:
         registry.register_router(
-            reg.feature_id, reg.router, stage=reg.stage, security_control=reg.security_control
+            reg.feature_id,
+            reg.router,
+            stage=reg.stage,
+            security_control=reg.security_control,
+            # `RouterRegistration` grew a `rollout_feature_id`
+            # field -- omitting it here would restore every PRE-EXISTING registration with
+            # a DIFFERENT (None) value than it actually had, which `register_router`'s own
+            # idempotency check (same feature_id, everything else must match) would then
+            # reject as a conflict the next time anything re-registers it.
+            rollout_feature_id=reg.rollout_feature_id,
         )
     for reg in before_tasks:
         registry.register_lifespan_task(
