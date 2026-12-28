@@ -142,8 +142,7 @@ def test_a_single_sample_n_equals_one() -> None:
 
 
 def test_a_partial_30_percent_regression_is_caught_by_the_tail_rule_at_the_new_n() -> None:
-    """DA-erasure-scale-flake-1's own worked example (same block file as this fix): a
-    regression hitting only ~30% of erasures (e.g. a missing index making a minority of
+    """A regression hitting only ~30% of erasures (e.g. a missing index making a minority of
     erasures 5x slower) passed the OLD N=3 median check in ~4 of 5 runs (P(>= 2 of 3 hit)
     ~= 21.6%). At the new, larger sample (10 big users), 3 of 10 (30%) at 5x the limit still
     PASS the median (7 of 10 are normal, so the median sits on a normal sample) -- but the
