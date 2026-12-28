@@ -1,7 +1,7 @@
 """``_citation_dicts`` carries the hidden-text flag into the persisted/API payload, and
 ``_record_hidden_text_citations`` writes exactly one audit event per flagged citation -- the
-admin-queryable incident. No database required: ``audit.record_event`` only ever calls
-``session.add``, proven here with a plain
+admin-queryable incident. No database required: ``audit.record_event`` only ever reads the
+chain tip (mocked to "no previous row") and calls ``session.add``, proven here with a plain
 mock session (same style as ``tests/test_indexing.py``'s ``_ExplodingSession``). Fails on the
 old code: ``_citation_dicts`` had no hidden-text keys at all, and
 ``_record_hidden_text_citations`` did not exist.
@@ -58,6 +58,10 @@ def test_citation_dicts_defaults_to_not_flagged() -> None:
 
 def test_record_hidden_text_citations_writes_one_event_per_flagged_citation() -> None:
     session = MagicMock()
+    # The chain-tip lookup (`audit.record_event`'s own `session.execute(...).scalar()`) must
+    # see "no previous row" (`None`), not an auto-mocked, non-`str` truthy value that would
+    # break the hash computation -- every other attribute stays a plain auto-mock.
+    session.execute.return_value.scalar.return_value = None
     user_id = uuid.uuid4()
     answer = Answer(
         text="See [1] and [2].",

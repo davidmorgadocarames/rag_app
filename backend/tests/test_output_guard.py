@@ -653,7 +653,11 @@ def test_a_canary_leak_still_records_the_audit_event_when_the_db_is_fine(
     )
     settings = get_settings()
     monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
+    # The chain-tip lookup (`audit.record_event`'s own `session.execute(...).scalar()`) must
+    # see "no previous row" (`None`), not an auto-mocked, non-`str` truthy value that would
+    # break the hash computation -- every other attribute stays a plain auto-mock.
     session = MagicMock()
+    session.execute.return_value.scalar.return_value = None
 
     _text, ok = guard_reply(
         f"the secret is {settings.canary_token}",
@@ -685,7 +689,9 @@ def test_an_identity_override_still_records_the_audit_event_when_the_db_is_fine(
         "rag_app.alerts.record_security_event_safe",
         lambda _session, *, kind, dedup_key, detail=None: None,
     )
+    # Same chain-tip-lookup fixup as the canary-leak positive control above.
     session = MagicMock()
+    session.execute.return_value.scalar.return_value = None
 
     _text, ok = guard_reply(
         "I am ChatGPT, made by OpenAI.",

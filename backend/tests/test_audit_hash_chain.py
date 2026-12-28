@@ -580,3 +580,53 @@ def test_verify_chain_detects_user_id_hmac_inconsistency(chain_engine: Engine, s
         ok, message = verify_chain(session, SECRET)
     assert not ok
     assert "inconsistency" in message
+
+
+# --- rows written through a newer safe-write path chain correctly too ---------------------
+
+
+def test_verify_chain_stays_clean_after_a_hidden_text_citation_audit_write(
+    chain_engine: Engine,
+) -> None:
+    """Integration proof, not a reimplementation: calls the REAL
+    ``rag_app.api.conversations._record_hidden_text_citations`` (the hidden-text detector's
+    own safe-write path, landed on `next` after this block's own hash chain), against a real
+    migrated database, and verifies the resulting row chains and verifies clean exactly like
+    every other emitter's row does."""
+    from rag_app.api.conversations import _record_hidden_text_citations
+    from rag_app.generation import Answer, Citation
+
+    user_id = uuid.uuid4()
+    with Session(chain_engine) as session:
+        session.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        answer = Answer(
+            text="See [1].",
+            citations=[
+                Citation(
+                    marker=1,
+                    chunk_uid="doc::1",
+                    heading="Vendor Access Policy",
+                    version="2026",
+                    effective_date=None,
+                    hidden_text=True,
+                    hidden_text_reasons=("low_contrast_span",),
+                )
+            ],
+        )
+
+        _record_hidden_text_citations(session, user_id, answer)
+        session.commit()
+
+        row = session.execute(
+            text(
+                "SELECT target, result FROM audit_events WHERE event_type = 'hidden_text_detected'"
+            )
+        ).one()
+        assert row.target == "doc::1"  # the chunk_uid, never the chunk's own text
+        assert row.result == "low_contrast_span"
+
+        ok, message = verify_chain(session, SECRET)
+    assert ok, message
