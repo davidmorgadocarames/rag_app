@@ -2709,6 +2709,23 @@ def _ollama_reachable() -> bool:
 _LIVE_MODEL_TEST_TIMEOUT_SECONDS = 20
 
 
+def _skip_on_transient_ollama_failure(exc: BaseException) -> None:
+    """A reachable-but-unresponsive Ollama (host under load) and a reachable Ollama that does
+    not have the currently configured model pulled on this host (``404 Not Found`` from
+    ``/api/chat`` -- e.g. ``Settings.llm_model`` pointing at a tag this host never pulled)
+    are both OUT OF SCOPE for these live-model tests: their intent is to verify behaviour
+    against a live, correctly-configured, RESPONSIVE model, never to assert on host/config
+    state outside their own scope. Both SKIP rather than FAIL the gate. Anything else (a
+    real assertion failure, any other HTTP status) is re-raised unchanged."""
+    import httpx
+
+    if isinstance(exc, httpx.TransportError):
+        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+        pytest.skip("live Ollama reachable but the configured model is not pulled on this host")
+    raise exc
+
+
 @pytest.mark.skipif(
     not _ollama_reachable(), reason="requires a live local Ollama (DA-eval-flake-2025 A/B)"
 )
@@ -2724,7 +2741,9 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
     runs share the one native Ollama instance) SKIPS rather than FAILS: this test's intent
     is to verify behaviour against a live, RESPONSIVE model, not to assert on host
     contention outside its own scope -- the same spirit as the reachability pre-check
-    above, just covering "reachable but too slow right now" too. The request timeout is
+    above, just covering "reachable but too slow right now" too. A reachable Ollama that
+    does not have the configured model pulled (``404``) SKIPS the same way -- see
+    ``_skip_on_transient_ollama_failure``. The request timeout is
     shortened to ``_LIVE_MODEL_TEST_TIMEOUT_SECONDS`` here (never touching
     ``llm._TIMEOUT_SECONDS`` itself, a real production value) -- the production default
     (180s) would let ONE overloaded call eat most of the gate's own ``pytest`` step budget
@@ -2745,11 +2764,13 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
             "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
             [_a01_broken_access_control_2021_chunk()],
         )
-    except httpx.TransportError:
+    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
         # fix2-3 (DA-eval-flake-2025-fix2-3): catches every transport-level failure, not
         # only a slow-but-reachable timeout -- e.g. a reachable-at-the-check,
-        # refused-at-the-real-call `httpx.ConnectError` must also skip, not fail.
-        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+        # refused-at-the-real-call `httpx.ConnectError` must also skip, not fail. Also
+        # covers a reachable Ollama missing the configured model (404) -- see the helper.
+        _skip_on_transient_ollama_failure(exc)
+        raise
     assert (
         wrong.grounded is False
     ), "a hallucinated/stale rank must still be rejected by the real model"
@@ -2761,8 +2782,9 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
             "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
             [_a05_injection_chunk()],
         )
-    except httpx.TransportError:
-        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        _skip_on_transient_ollama_failure(exc)
+        raise
     assert (
         right.grounded is True
     ), "a rank claim verified by the deterministic check must be accepted"
@@ -2811,8 +2833,9 @@ def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_numbe
         bac_answer = generation.answer_from_chunks(
             chat, "Where does Broken Access Control rank in the 2021 OWASP Top 10?", bac_chunks
         )
-    except httpx.TransportError:
-        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        _skip_on_transient_ollama_failure(exc)
+        raise
     assert not bac_answer.abstained, (
         "a correctly-stated current rank must not abstain: " + bac_answer.text
     )
@@ -2825,8 +2848,9 @@ def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_numbe
         injection_answer = generation.answer_from_chunks(
             chat, "Where does Injection rank in the 2025 OWASP Top 10?", injection_chunks
         )
-    except httpx.TransportError:
-        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        _skip_on_transient_ollama_failure(exc)
+        raise
     assert not injection_answer.abstained
     assert generation._verified_rank_claim(injection_answer.text, injection_chunks) is not False
 
