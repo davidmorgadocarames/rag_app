@@ -43,12 +43,22 @@ def _client() -> TestClient:
 
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional (the login-MFA gate refuses every
+    route for an unenrolled account regardless of ``stepped_up``); ``stepped_up=False``
+    stamps ``mfa_verified_at`` in the PAST (decayed) rather than never, so this session
+    still satisfies the login gate and the 403 these tests expect keeps coming from the
+    admin step-up check (``require_permission_and_mfa``), not the broader login gate."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"switches-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {
@@ -80,7 +90,13 @@ def test_admin_switches_list_returns_categories_and_empty_list(db_engine: Engine
         "rollout",
     }
     assert body["switches"] == []
-    assert "stack-health-endpoint" in body["rollout_eligible_feature_ids"]
+    # Only a `switchable` entry is ever eligible -- today NO real
+    # launched feature opts in (every one is a security/privacy/stack/admin/quality control
+    # or has simply not opted in yet, see `test_rollout_never_switchable.py`), so this list
+    # is honestly empty rather than offering a security control the write side would refuse
+    # anyway.
+    assert body["rollout_eligible_feature_ids"] == []
+    assert "stack-health-endpoint" not in body["rollout_eligible_feature_ids"]
     assert "rag-answer-cache" not in body["rollout_eligible_feature_ids"]  # dormant today
 
 
@@ -129,9 +145,16 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
     assert [s["switch_id"] for s in listed["switches"]] == ["chat:pause_all"]
 
     with Session(db_engine) as session:
-        action = session.scalar(select(AdminAction).where(AdminAction.action == "switch_set"))
+        # Narrowed by target (same pattern as `..._clear_removes_it_and_is_audited` below):
+        # this file's own `db_url` is session-scoped, and another file's own switch_set audit
+        # row for a DIFFERENT switch_id could otherwise be the first one this unfiltered query
+        # finds, whenever that file's tests ran earlier in the same session.
+        action = session.scalar(
+            select(AdminAction).where(
+                AdminAction.action == "switch_set", AdminAction.target == "chat:pause_all"
+            )
+        )
         assert action is not None
-        assert action.target == "chat:pause_all"
         assert action.result == "on"
 
     # Fix round 1: this file's own `db_url` is session-scoped (one shared database for every
@@ -154,13 +177,19 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
         # Already wired since 15-switches-be fix round 1 -- unchanged.
         ("accounts:freeze_creation", "accounts", {}, True),
         ("email:pause_sends", "email", {}, True),
-        # Rollout is fully wired (rag_app.rollout/switches.store, used by GET /me/features).
-        ("rollout:stack-health-endpoint", "rollout", {}, True),
-        # DA-15-switches-be-2-r1: Agent tools / Models have no real target to gate yet (no
-        # MCP/agent tool before Phase 17, no model catalogue before 15-model-be) -- the two
-        # categories ADDED to NOT_YET_ENFORCED_PREFIXES by this block.
+        # Rollout's own "is this switch actually enforced" truth depends on the TARGET
+        # feature's own `switchable` flag -- covered by its own dedicated tests below, not
+        # this generic parametrize (every REAL `launched` feature today is non-switchable,
+        # so a rollout write here would be refused with 422, not 200 -- a different shape
+        # than every other row in this table).
+        #
+        # Agent tools has no real target to gate yet (no MCP/agent
+        # tool before Phase 17) -- stays in NOT_YET_ENFORCED_PREFIXES.
         ("agent_tools:tool:fake-tool", "agent_tools", {}, False),
-        ("models:retire:fake-model", "models", {}, False),
+        # `is_model_retired` (rag_app.switches.store) is now read
+        # for real by the model catalogue -- `"models:"` removed
+        # from NOT_YET_ENFORCED_PREFIXES, so this now reads `enforced: true` too.
+        ("models:retire:fake-model", "models", {}, True),
         # DEBT-104 (block block-ip-enforce): `/admin/requests`' "block IP" action sets an
         # `accounts:block_ip:<ip_hmac>` switch through this same `set_switch` call, and the
         # request-path enforcement middleware (`rag_app.api.app`) now reads it for real on
@@ -237,6 +266,9 @@ def test_admin_switches_set_refuses_to_suspend_the_only_remaining_active_admin(
         acting_admin = create_admin(session, acting_email, "correct horse battery staple 9")
         acting_admin_id = acting_admin.id
         raw = create_session(session, acting_admin)
+        from conftest import ensure_mfa_enrolled
+
+        ensure_mfa_enrolled(session, acting_admin_id)
         set_mfa_verified(session, raw)
         other_admin = create_admin(
             session,
@@ -412,3 +444,70 @@ def test_admin_switches_set_with_expiry_in_the_past_reads_as_not_engaged(
         from rag_app.switches.store import is_email_sending_paused
 
         assert is_email_sending_paused(session) is False
+
+
+# --- never-switchable write refusal + the panel's "enforced"/
+# "ignored" label truth --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "feature_id",
+    ["identity-mfa", "privacy-asynchronous-erasure", "admin-api"],
+)
+def test_admin_switches_set_rollout_for_a_security_control_is_refused_422(
+    db_engine: Engine, feature_id: str
+) -> None:
+    """An admin must never be able to turn off MFA, erasure or the
+    admin API itself through a rollout row -- refused with 422 (a well-formed request,
+    refused on policy grounds), distinct from the 400 a dormant/unknown id still gets."""
+    client = _client()
+    headers = _admin_headers(db_engine, stepped_up=True)
+    response = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={"switch_id": f"rollout:{feature_id}", "category": "rollout", "mode": "off"},
+    )
+    assert response.status_code == 422, response.text
+    assert "not switchable" in response.text
+
+
+def test_admin_switches_reports_a_switchable_rollout_row_as_enforced(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flip side of the 422 tests above: once a feature genuinely opts in
+    (``switchable=True``), setting its rollout IS accepted and reads back ``enforced:
+    true`` -- the panel never under-claims for a real, switchable feature either."""
+    import dataclasses
+
+    from rag_app import features, rollout
+    from rag_app.api import admin_switches
+
+    fixture_id = next(e.id for e in features.REGISTRY if e.stage == "launched" and not e.dev_only)
+    patched = tuple(
+        dataclasses.replace(entry, switchable=True) if entry.id == fixture_id else entry
+        for entry in features.REGISTRY
+    )
+    # Three separate module-level bindings of the same name (`from rag_app.features import
+    # REGISTRY`, each its own copy of the reference) -- all three read `switchable` off the
+    # patched entry: `rollout.REGISTRY` (validate_rollout_target/is_enabled_for),
+    # `admin_switches.REGISTRY` (the eligibility list + `_is_enforced`), and `features.
+    # REGISTRY` itself (every other reader, e.g. `is_live`).
+    monkeypatch.setattr(rollout, "REGISTRY", patched)
+    monkeypatch.setattr(admin_switches, "REGISTRY", patched)
+    monkeypatch.setattr(features, "REGISTRY", patched)
+
+    client = _client()
+    headers = _admin_headers(db_engine, stepped_up=True)
+    response = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={"switch_id": f"rollout:{fixture_id}", "category": "rollout", "mode": "off"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["switch"]["enforced"] is True
+    assert (
+        fixture_id
+        in client.get("/admin/switches", headers=headers).json()["rollout_eligible_feature_ids"]
+    )
+
+    client.delete(f"/admin/switches/rollout:{fixture_id}", headers=headers)

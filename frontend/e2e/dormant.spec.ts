@@ -32,13 +32,20 @@ test("GET /me/features lists only launched features -- rag-answer-cache never ap
 
   const response = await page.request.get("/api/me/features");
   expect(response.status()).toBe(200);
-  const body = (await response.json()) as { features: { id: string; rollout: string }[] };
+  const body = (await response.json()) as {
+    features: { id: string; rollout: string; enabled_for_me: boolean }[];
+  };
 
   const ids = body.features.map((f) => f.id);
   expect(ids.length).toBeGreaterThan(0);
   expect(ids).not.toContain("rag-answer-cache");
   for (const feature of body.features) {
     expect(["off", "percentage", "groups", "on"]).toContain(feature.rollout);
+    // Every real launched feature today is
+    // non-switchable (test_rollout_never_switchable.py's own pinned contract) --
+    // `is_enabled_for` always reads `True` for one of those, whatever `rollout` says.
+    expect(typeof feature.enabled_for_me).toBe("boolean");
+    expect(feature.enabled_for_me).toBe(true);
   }
 });
 
@@ -50,9 +57,12 @@ test("GET /me/features is refused without a session", async ({ page }) => {
 test("the admin Triage panel shows 'Dormant' for rag-answer-cache, never 'Critical'/'Off here'", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1: this seeded admin is deliberately left un-enrolled (DEBT-051/
+  // DEC-041 precedent -- `enrolAndStepUpMfa` right below does a REAL first-time enrolment
+  // through the UI), so the forced-login gate lands it on /account/security, never /chat.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await expect(page).toHaveURL(/\/account\/security$/);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await expect(page.getByTestId("admin-triage-panel")).toBeVisible();

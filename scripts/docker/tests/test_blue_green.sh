@@ -51,6 +51,9 @@ scenario_drain() (
   port=$((20000 + RANDOM % 9000))
   active_dir="$(mktemp -d)"
   trap 'docker compose -f "'"$COMPOSE_FILE"'" -p "'"$project"'" --profile blue --profile green down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf "'"$active_dir"'"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 
   cp "$FIXTURE_DIR/upstreams/blue.caddy" "$active_dir/upstream.caddy"
   echo blue >"$active_dir/color"
@@ -104,6 +107,9 @@ scenario_rollback() (
   port=$((20000 + RANDOM % 9000))
   active_dir="$(mktemp -d)"
   trap 'docker compose -f "'"$COMPOSE_FILE"'" -p "'"$project"'" --profile blue --profile green down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf "'"$active_dir"'"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 
   cp "$FIXTURE_DIR/upstreams/blue.caddy" "$active_dir/upstream.caddy"
   echo blue >"$active_dir/color"

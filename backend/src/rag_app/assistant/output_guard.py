@@ -322,7 +322,7 @@ def guard_reply(
                 from rag_app.alerts import record_security_event_safe
 
                 record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
-                audit.record_event(session, audit.EVENT_CANARY_LEAK)
+                audit.record_event_safe(session, audit.EVENT_CANARY_LEAK)
             return _fallback_template(kind, language), False
         if contains_identity_override_claim(text):
             logger.warning(
@@ -334,7 +334,7 @@ def guard_reply(
                 record_security_event_safe(
                     session, kind="identity_override", dedup_key="identity_override"
                 )
-                audit.record_event(session, audit.EVENT_IDENTITY_OVERRIDE)
+                audit.record_event_safe(session, audit.EVENT_IDENTITY_OVERRIDE)
             return identity_reply(language or "en"), False
         if kind == "grounded":
             if citation_count < 1:
