@@ -221,12 +221,11 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     the two newest MODEL-CHANGING migrations add, so the INSERT/SELECT test below is a real
     proof, not a no-op that would pass regardless of what those migrations did.
 
-    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
-    17-A, DA-17-A-1/DA-17-A-2): some migrations are "ormless" (raw SQL only, no `db.models`
-    class, see each such migration's own docstring for why) -- the window this assertion
-    anchors on always skips those, so it always lands right before the two NEWEST migrations
-    that actually touched `db/models.py`, whatever file-position gap an ormless migration in
-    between would otherwise introduce.
+    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha`: some
+    migrations are "ormless" (raw SQL only, no `db.models` class, see each such migration's
+    own docstring for why) -- the window this assertion anchors on always skips those, so it
+    always lands right before the two NEWEST migrations that actually touched `db/models.py`,
+    whatever file-position gap an ormless migration in between would otherwise introduce.
 
     Slides forward once more at this merge: two blocks each added their own model-touching
     migration on top of the same prior head, renumbered onto one another at merge time. The
