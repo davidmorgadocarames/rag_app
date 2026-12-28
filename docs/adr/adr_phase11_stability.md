@@ -221,7 +221,11 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    deployed SHA (GitHub Deployments; only `docs/**`, `**/*.md`, `deploy/k8s/**` → skip),
    deploys images by digest, and refuses any SHA without the commit status
    `secrag/gate-full` = success that a local `gate.sh --full` PASS publishes for exactly that
-   SHA (D-2026-09-27-7 b) — a skipped pre-push hook can no longer reach Azure. CI runs can
+   SHA (D-2026-09-27-7 b) — a skipped pre-push hook can no longer reach Azure. Residual risk:
+   a commit status is not a cryptographic proof — it accepts any writer with repo write
+   access, so the exact-SHA `secrag/gate-full` check is a backstop against a skipped or
+   bypassed local hook, not a guarantee that the named gate run actually produced the status
+   (solo-maintainer repo; no second writer exists today to forge one). CI runs can
    finish out of order (a re-run of an old commit), so the plan also skips a SHA that is no
    longer the tip of `main` at plan time (its successor's run deploys) and a SHA that equals
    or is an ancestor of the last deployed one — CD never rolls back. A real manual dispatch
