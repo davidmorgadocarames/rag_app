@@ -43,7 +43,11 @@ from rag_app.llm import (
 
 FAKE_ANSWER_MARKER = "(fake LLM provider)"
 INSUFFICIENT_REPLY = "INSUFFICIENT_CONTEXT"
-GROUNDEDNESS_REPLY = "GROUNDED\nSUFFICIENT"
+# A single space, not a newline: the verdict grammar now requires the exact two-word shape
+# the prompt asks for ("GROUNDED SUFFICIENT"), fullmatched with a literal space between the
+# two words -- a newline-separated reply no longer counts as well-formed and fails closed by
+# design. The fake must emit the well-formed shape to still represent a compliant model.
+GROUNDEDNESS_REPLY = "GROUNDED SUFFICIENT"
 OTHER_REPLY = f"Deterministic test reply {FAKE_ANSWER_MARKER}."
 
 # `rag_app.generation.build_context` wraps context block n as `<<<CONTEXT_n>>>` (via
