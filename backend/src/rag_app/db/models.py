@@ -417,7 +417,7 @@ class DataExport(Base):
     expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     download_token_hash: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     download_token_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    # 0026: a hash of the session id that requested this export -- the download claim also
+    # 0027: a hash of the session id that requested this export -- the download claim also
     # requires a match on THIS column (see rag_app.privacy.export.consume_download_for_user),
     # binding the eventual download to the SAME session that requested it.
     session_hash: Mapped[str | None] = mapped_column(String, nullable=True)

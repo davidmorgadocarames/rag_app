@@ -1,7 +1,7 @@
 """data_exports.session_hash
 
-Revision ID: 0026_export_session_hash
-Revises: 0025_conversation_model
+Revision ID: 0027_export_session_hash
+Revises: 0026_chunk_hidden_text
 Create Date: 2026-12-25
 
 Written against the integration branch's head at the time this change started
@@ -38,8 +38,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0026_export_session_hash"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0027_export_session_hash"
+down_revision: str | None = "0026_chunk_hidden_text"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
