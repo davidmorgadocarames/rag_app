@@ -8,13 +8,27 @@ erasure work) AND using the median, not the max, over the batch (one noisy sampl
 baseline cost under concurrent load is not a regression either -- confirmed by a real
 ``gate.sh --only erasure-scale`` run where no flush stalled at all, yet a max-based check
 still failed by a few ms).
+
+A follow-up fix (``--big-users`` raised from 3 to 10, plus a secondary tail rule) closes a
+pre-existing gap: at N=3 the median only reflects a regression that hits at least 2 of the 3
+sampled users, so a regression affecting a minority of erasures could pass the median almost
+every run. The tests below cover both changes together (they are coupled -- the tail rule
+would collapse to a max-based check at the old, smaller N): a deterministic ~30%-of-requests
+slowdown is caught, a uniform slowdown still fails, normal noise passes, and the N-boundary/
+exclusion edge cases (exactly 1 vs 2 tail samples, flush-stall exclusion, N=1, empty).
 """
 
 from __future__ import annotations
 
 import statistics
 
-from rag_app.devtools.erasure_scale import FLUSH_STALL_MS, REQUEST_LIMIT_MS, _erasure_timing
+from rag_app.devtools.erasure_scale import (
+    FLUSH_STALL_MS,
+    REQUEST_LIMIT_MS,
+    TAIL_LIMIT_MS,
+    TAIL_MULTIPLIER,
+    _erasure_timing,
+)
 
 
 def _scale_sample(ms: float, commit_ms: float) -> dict[str, float]:
@@ -105,6 +119,8 @@ def test_empty_dataset_does_not_raise() -> None:
     assert timing == {
         "outside_flush": [],
         "flush_outliers": [],
+        "tail_outliers": [],
+        "tail_count": 0,
         "median_round_trip_ms": 0.0,
         "max_round_trip_ms": 0.0,
         "median_outside_flush_ms": 0.0,
@@ -118,6 +134,103 @@ def test_a_single_sample_n_equals_one() -> None:
     assert timing["max_outside_flush_ms"] == 40.0
     assert timing["median_round_trip_ms"] == 50.0
     assert timing["flush_outliers"] == []
+    assert timing["tail_outliers"] == []
+    assert timing["tail_count"] == 0
+
+
+# --- secondary tail rule (alongside the median, never replacing it) ---------------------
+
+
+def test_a_partial_30_percent_regression_is_caught_by_the_tail_rule_at_the_new_n() -> None:
+    """DA-erasure-scale-flake-1's own worked example (same block file as this fix): a
+    regression hitting only ~30% of erasures (e.g. a missing index making a minority of
+    erasures 5x slower) passed the OLD N=3 median check in ~4 of 5 runs (P(>= 2 of 3 hit)
+    ~= 21.6%). At the new, larger sample (10 big users), 3 of 10 (30%) at 5x the limit still
+    PASS the median (7 of 10 are normal, so the median sits on a normal sample) -- but the
+    tail rule (at most 1 sample's erasure work over 1.5x the limit) FAILS, because 3 > 1. The
+    median alone would have missed this regression at the new N too; the tail rule is what
+    catches it."""
+    fast_commit = 5.0
+    slow = _scale_sample(5 * REQUEST_LIMIT_MS + fast_commit, fast_commit)
+    normal = _scale_sample(20.0 + fast_commit, fast_commit)
+    samples = [slow] * 3 + [normal] * 7
+    timing = _erasure_timing(samples)
+    assert timing["median_outside_flush_ms"] < REQUEST_LIMIT_MS  # median alone: still PASSES
+    assert timing["tail_count"] == 3
+    assert timing["tail_count"] > 1  # tail rule: FAILS -- this is the gap it closes
+
+
+def test_a_uniform_slowdown_at_the_new_n_still_fails_both_rules() -> None:
+    """No regression in the existing median coverage: a uniform slowdown across every sample
+    still fails the median (as it always did) AND the new tail rule (every sample is over the
+    tail bound too)."""
+    fast_commit = 5.0
+    samples = [_scale_sample(2 * REQUEST_LIMIT_MS + fast_commit, fast_commit)] * 10
+    timing = _erasure_timing(samples)
+    assert timing["median_outside_flush_ms"] >= REQUEST_LIMIT_MS
+    assert timing["tail_count"] == 10
+    assert timing["tail_count"] > 1
+
+
+def test_normal_noise_at_the_new_n_passes_both_rules() -> None:
+    """10 samples of realistic concurrent-load noise (a few close to, but under, the limit;
+    none anywhere near the 1.5x tail bound) -- the same noise shape the median fix was built
+    to tolerate, now at the new sample size, passes both rules."""
+    samples = [
+        _scale_sample(158.1, 15.8),
+        _scale_sample(217.6, 16.9),
+        _scale_sample(200.1, 11.3),
+        _scale_sample(40.0, 5.0),
+        _scale_sample(55.0, 6.0),
+        _scale_sample(45.0, 4.0),
+        _scale_sample(60.0, 7.0),
+        _scale_sample(50.0, 5.0),
+        _scale_sample(48.0, 6.0),
+        _scale_sample(52.0, 5.0),
+    ]
+    timing = _erasure_timing(samples)
+    assert timing["median_outside_flush_ms"] < REQUEST_LIMIT_MS
+    assert timing["tail_count"] == 0
+
+
+def test_exactly_one_sample_over_the_tail_bound_passes_the_tail_rule() -> None:
+    """The rule's own stated tolerance: AT MOST 1 sample over 1.5x the limit still passes."""
+    fast_commit = 5.0
+    samples = [_scale_sample(20.0 + fast_commit, fast_commit)] * 9 + [
+        _scale_sample(TAIL_LIMIT_MS + fast_commit + 1.0, fast_commit)
+    ]
+    timing = _erasure_timing(samples)
+    assert timing["tail_count"] == 1
+    assert (timing["tail_count"] <= 1) is True  # the rule itself: PASS
+    assert timing["median_outside_flush_ms"] < REQUEST_LIMIT_MS
+
+
+def test_exactly_two_samples_over_the_tail_bound_fails_the_tail_rule() -> None:
+    fast_commit = 5.0
+    samples = [_scale_sample(20.0 + fast_commit, fast_commit)] * 8 + [
+        _scale_sample(TAIL_LIMIT_MS + fast_commit + 1.0, fast_commit)
+    ] * 2
+    timing = _erasure_timing(samples)
+    assert timing["tail_count"] == 2
+    assert (timing["tail_count"] <= 1) is False  # the rule itself: FAIL
+    assert timing["median_outside_flush_ms"] < REQUEST_LIMIT_MS  # median unaffected: still PASS
+
+
+def test_a_flush_stall_sample_is_excluded_from_the_tail_rule_too() -> None:
+    """The tail rule is computed from ``outside_flush`` -- the SAME values the median already
+    excludes the COMMIT flush from -- so a single host-disk flush stall (reported as a flush
+    outlier, never failed on) must not also count toward the tail rule just because its own
+    round trip happens to be large."""
+    samples = [_scale_sample(20.0 + 900.0, 900.0)] + [_scale_sample(20.0 + 5.0, 5.0)] * 9
+    timing = _erasure_timing(samples)
+    assert timing["flush_outliers"] == [1]
+    assert timing["tail_outliers"] == []
+    assert timing["tail_count"] == 0
+
+
+def test_tail_limit_is_one_and_a_half_times_the_request_limit() -> None:
+    assert TAIL_MULTIPLIER == 1.5
+    assert TAIL_LIMIT_MS == REQUEST_LIMIT_MS * 1.5
 
 
 def test_a_missing_commit_sentinel_is_treated_as_zero_not_a_negative_duration() -> None:
