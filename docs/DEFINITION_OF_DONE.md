@@ -384,7 +384,7 @@ are a human/agent checklist.
 | `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
 | `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
 | `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
-| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
+| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, `sandbox-image`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
 | `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
@@ -410,6 +410,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
 | `docker-prod-static` | - | 20 s | `docker-prod` | own throwaway projects | 900 s |
+| | | | `sandbox-image` | own throwaway image/container | 300 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -708,6 +709,13 @@ blue/green switch's drain and rollback behaviour against a deterministic fixture
 `scripts/docker/verify_prod_boot.sh` builds the real images and boots `compose.prod.yml`
 behind TLS, checking the backend/frontend containers run non-root. Both scripts own their
 throwaway compose project/ports/secrets and tear themselves down (EXIT trap) even on failure.
+
+`sandbox-image` (`deploy/k8s/sandbox/image/smoke_test.sh`; not in `--fast`): builds the
+code-fix sandbox image and smoke-runs it with the real Deployment shape
+(`--network none`, non-root uid/gid, the two tmpfs mounts, read from
+`deploy/k8s/sandbox/deployment.yaml` itself) against 4 fixtures (SQLi, XSS, clean, malformed),
+the same script CI's own `sandbox-image` job (path-filtered to `deploy/k8s/sandbox/image/**`
+and `backend/src/rag_app/codefix/sandbox_service.py`) runs.
 
 Gate-project setup (up + roles + migrate + seed restore) has its own 300 s budget; building a
 cached venv (below) has 900 s. Measured on the development machine (2026-10-01, end of

@@ -42,8 +42,8 @@
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
-#                                     backup-drill, docker-prod, the real --k8s steps) whose
-#                                     own declared fingerprint did not change since the last
+#                                     backup-drill, docker-prod, sandbox-image, the real --k8s
+#                                     steps) whose own declared fingerprint did not change since the last
 #                                     recorded PASS for this tree reuses that PASS ("PASS
 #                                     (reused from <sha>)") instead of running again; a FAIL
 #                                     is never reused (docker-prod-static, the fast-tier
@@ -248,6 +248,7 @@ backup-drill     db 300
 erasure-scale    db 600
 latency          seed 900
 restart-check    docker 900
+sandbox-image    docker 300
 docker-prod      docker 900
 exam-env         seed 30
 eval             seed 1200
@@ -353,7 +354,11 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
 # by the fast tier's
 # own low cost, the same reason no other fast ("-") step is cacheable here.
-CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
+# sandbox-image is listed too: unlike docker-prod-static it is NOT path-filtered the way CI's
+# own `sandbox-image` job is, so every `--full` train pays its real docker build+boot cost
+# even when nothing under its fingerprint changed, exactly the cost `--cache` exists to avoid
+# for the other `docker`-marker steps above.
+CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod sandbox-image k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
   for n in $CACHE_STEPS; do [ "$n" = "$1" ] && return 0; done
@@ -1424,6 +1429,19 @@ step_restart-check() {
   env -u JWT_SECRET -u CSRF_SECRET -u CLIENT_IP_HMAC_KEYS -u DATA_MASTER_KEY -u ENV bash "$REPO_ROOT/scripts/restart_check.sh" \
     --project secrag-gate-rc --restart-project secrag-gate-rc2 --restart-master-key 2>&1 \
     | sed 's/^/  /'
+  return "${PIPESTATUS[0]}"
+}
+
+# Builds the code-fix sandbox image (deploy/k8s/sandbox/image/Dockerfile) and smoke-runs it
+# with the real Deployment shape (--network none, uid/gid 10001, tmpfs mounts read straight
+# from deploy/k8s/sandbox/deployment.yaml) -- own throwaway image/container, same `docker`
+# marker family as restart-check (not in --fast: a multi-stage build + container boot is too
+# heavy for that budget). CI's `sandbox-image` job runs the identical script, path-filtered.
+step_sandbox-image() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  need_venv || return 1
+  SMOKE_PYTHON="$PY" bash "$REPO_ROOT/deploy/k8s/sandbox/image/smoke_test.sh" 2>&1 | sed 's/^/  /'
   return "${PIPESTATUS[0]}"
 }
 
