@@ -2,8 +2,8 @@
 admin-assisted lost-MFA-factor reset workflow table and the concurrent-session-cap
 eviction notice column.
 
-Revision ID: 0026_mfa_reset
-Revises: 0025_conversation_model
+Revision ID: 0027_mfa_reset
+Revises: 0026_chunk_hidden_text
 Create Date: 2026-12-25
 
 Written against `next`'s head at the time this migration was created
@@ -44,8 +44,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0026_mfa_reset"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0027_mfa_reset"
+down_revision: str | None = "0026_chunk_hidden_text"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -102,7 +102,7 @@ def _require_roles() -> None:
     missing = [r for r in REQUIRED_ROLES if r not in present]
     if missing:
         raise RuntimeError(
-            "0026 grants to database roles that do not exist: "
+            "0027 grants to database roles that do not exist: "
             + ", ".join(missing)
             + " — run db/roles.sql first (scripts/db/apply_roles.sh; compose db-roles)"
         )
@@ -128,7 +128,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     if op.get_bind().execute(text(REFUSE_DOWNGRADE_SQL)).scalar_one():
         raise RuntimeError(
-            "refusing to downgrade 0026: a mfa_reset_requests row or a session evicted by the"
+            "refusing to downgrade 0027: a mfa_reset_requests row or a session evicted by the"
             " concurrent-session cap exists. The downgrade is not a rollback path once such"
             " data exists — roll back images instead (ADR phase 11, Rollback)."
         )

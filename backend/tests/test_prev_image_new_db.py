@@ -244,18 +244,17 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     predates ``Department`` but keeps every earlier addition (``RequestLog``,
     ``DataExport``, ``Switch``), same "slides forward" pattern as every earlier note above.
 
-    Slides forward again at this merge: ``mfa_reset`` (adds ``MfaResetRequest``) and
-    ``chunk_hidden_text`` (edits the existing ``Chunk`` class, adds no new one) both land as
-    file ``0026`` in parallel, from two independently-developed migrations; the
-    walk's file-name tie-break (``mfa_reset`` sorts after ``chunk_hidden_text``) picks
-    ``mfa_reset`` as the newest and ``chunk_hidden_text`` as the second-newest
-    model-touching migration, so the "previous image" now predates both and keeps every
-    earlier addition (``Department``/``UserDepartment``/``DepartmentGrantPending``,
-    ``DataExport``, ``RequestLog``, ``Switch``) -- there is nothing class-level to assert
-    absent for ``chunk_hidden_text`` itself, since it only adds columns to the existing
-    ``Chunk`` class rather than a new one. The merge-time migration renumber that follows
-    this round reassigns one of the two 0026 files onto `next`'s real head, which slides the
-    window once more next time."""
+    Slides forward again at this merge: ``0026_chunk_hidden_text`` (edits the existing
+    ``Chunk`` class, adds no new one) and ``0027_mfa_reset`` (adds ``MfaResetRequest``, the
+    renumbered form of what was originally written as a colliding ``0026_mfa_reset`` -- both
+    this migration and ``0026_chunk_hidden_text`` were independently written against the same
+    prior head and landed with the same file number; renumbered onto ``0026_chunk_hidden_text``'s
+    head by hand, following the merge tooling's own renumbering algorithm) are now the two
+    newest model-touching migrations, in that numeric order. The "previous image" now predates
+    both and keeps every earlier addition (``Department``/``UserDepartment``/
+    ``DepartmentGrantPending``, ``DataExport``, ``RequestLog``, ``Switch``) -- there is nothing
+    class-level to assert absent for ``chunk_hidden_text`` itself, since it only adds columns
+    to the existing ``Chunk`` class rather than a new one."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
