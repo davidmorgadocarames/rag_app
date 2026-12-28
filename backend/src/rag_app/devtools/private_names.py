@@ -26,6 +26,11 @@ that named ``status/blocks/21-0.md`` and the gate did not catch it). DEBT-105: t
 over every tracked Markdown file AND every tracked ``*.py``/``*.sh``/``*.ts``/``*.tsx``/
 ``*.yaml``/``*.yml``/``*.toml`` source file (comments and strings are public too) -- ~27
 tracked source files were found naming a private planning file in a comment and reworded. The
+source-file set was later widened again to the remaining tracked text types that can carry a
+comment or a human-readable string: ``*.json``/``*.jsonl``/``*.txt``/``*.mjs``/``*.sql``/
+``*.tmpl``/``*.css``/``*.ini``/``*.in``/``*.mako``/``*.pl``, every ``Dockerfile`` in the tree,
+everything under ``.github/`` and the two root dotfiles (``.gitignore``, ``.gitleaksignore``)
+whose own comments had leaked a private path -- reworded, not exempted, like any other hit. The
 wording denylist (below) is a second, independent check folded into the same step, scanning the
 same Markdown + source files. Both checks exempt this module's own file and the handful of its
 own regression-test files that must literally name the denylisted words/private names to
@@ -120,8 +125,35 @@ _DENYLIST_PATTERNS = [
 
 # Source file extensions both the private-name check and the wording denylist scan
 # (comments/docstrings/strings in source are just as public as a Markdown doc; DEBT-105
-# extended the private-name check from Markdown-only to this same source-file set).
-_SOURCE_GLOBS = ("*.py", "*.sh", "*.ts", "*.tsx", "*.yaml", "*.yml", "*.toml")
+# extended the private-name check from Markdown-only to this same source-file set). Widened
+# again to every remaining tracked text type that can carry a comment or human-readable string
+# -- data/config/template files, every `Dockerfile`, `.github/**` and the two root dotfiles
+# that had a live leak in their own comments (`.gitignore`, `.gitleaksignore`). Kept to text
+# types only: a wide glob over a binary-ish tracked file (e.g. an archive) would read garbage.
+_SOURCE_GLOBS = (
+    "*.py",
+    "*.sh",
+    "*.ts",
+    "*.tsx",
+    "*.yaml",
+    "*.yml",
+    "*.toml",
+    "*.json",
+    "*.jsonl",
+    "*.txt",
+    "*.mjs",
+    "*.sql",
+    "*.tmpl",
+    "*.css",
+    "*.ini",
+    "*.in",
+    "*.mako",
+    "*.pl",
+    "*Dockerfile*",
+    ".github/**",
+    ".gitignore",
+    ".gitleaksignore",
+)
 
 # This module's own file names every denylisted word/private name (to define the lists); its
 # own regression-test files deliberately contain fixture lines that must match (to prove the

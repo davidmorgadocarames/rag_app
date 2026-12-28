@@ -46,8 +46,9 @@ test("chat: the plan panel is collapsed by default, shows a live status, and exp
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByTestId("plan-panel-list")).toHaveCount(0);
 
-  // Wait for the full answer (proves the real pipeline ran end to end): the panel's last
-  // plan step for a security question is always "Writing answer".
+  // Wait for the full answer (proves the pipeline ran end to end: real router code path,
+  // retrieval and rerank; the answer itself comes from the gate's fake chat provider,
+  // DEC-170): the panel's last plan step for a security question is always "Writing answer".
   await expect(thread.getByText(/Sources/)).toBeVisible({ timeout: 60_000 });
   await expect(page.getByTestId("plan-panel-current")).toHaveText("Writing answer");
 
@@ -66,10 +67,12 @@ test("chat: the plan panel is collapsed by default, shows a live status, and exp
   const list = page.getByTestId("plan-panel-list");
   await expect(list).toBeVisible();
 
-  // Every plan step this question's real router/retrieval path produces, in order, each
-  // with its own real (non-empty) detail text -- never the literal placeholder/no steps.
-  // The exact `standalone_query` wording is the real LLM's own rewrite (never pinned
-  // verbatim here -- that is `eval/golden_set_v2*`'s job); only the FIXED, code-controlled
+  // Every plan step this question's router/retrieval path produces, in order, each with its
+  // own real (non-empty) detail text -- never the literal placeholder/no steps. On the gate
+  // the router call is answered by the fake chat provider (DEC-170: the router's own
+  // conservative `security` fallback, carrying the query unchanged); with a real model the
+  // `standalone_query` wording is the model's own rewrite. Either way it is never pinned
+  // verbatim here (that is `eval/golden_set_v2*`'s job); only the FIXED, code-controlled
   // shape of each label is asserted.
   await expect(page.getByTestId("plan-panel-entry-understood")).toHaveText(/^Understood: security\/en$/);
   await expect(page.getByTestId("plan-panel-entry-searching")).toHaveText(/^Searching: .+$/);

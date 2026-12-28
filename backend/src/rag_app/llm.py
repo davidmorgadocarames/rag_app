@@ -2,7 +2,8 @@
 
 Two interchangeable providers implement the same ``ChatClient`` interface:
 ``OllamaChat`` (local qwen, the free/dev default) and ``AzureOpenAIChat`` (the hosted
-cloud provider). ``make_chat_client`` picks one from ``LLM_PROVIDER``. The HTTP call is
+cloud provider). ``make_chat_client`` picks one from ``LLM_PROVIDER`` (plus the test-only
+``fake``, ``rag_app.llm_fake``, refused unless ``ENV=dev``). The HTTP call is
 isolated from message building so callers/tests can construct prompts without a live
 server.
 
@@ -912,4 +913,16 @@ def make_chat_client(
         return OllamaChat(model=model_override)
     if provider == "azure_openai":
         return AzureOpenAIChat(deployment=model_override)
-    raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama' or 'azure_openai')")
+    if provider == "fake":
+        # T16.3.3/DEC-170: test-only provider. Refused here too (not only by
+        # config.validate_api_settings at API start-up) so a Job/CLI that never runs the API
+        # checks cannot reach it either; ENV defaults to "prod", so only an explicit ENV=dev
+        # passes (fail closed).
+        if settings.env != "dev":
+            raise ValueError("LLM_PROVIDER=fake is test-only and is refused unless ENV=dev")
+        from rag_app.llm_fake import FakeChat
+
+        return FakeChat()
+    raise ValueError(
+        f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama', 'azure_openai' or 'fake')"
+    )
