@@ -43,4 +43,22 @@ export default defineConfig({
     // blanket timeout raise.
     reducedMotion: "reduce",
   },
+  // DEC-170 (block e2e-fake-llm): the gate's e2e backend runs on the deterministic fake chat
+  // provider; only the @real-llm spec talks to the real model. scripts/gate.sh's step_e2e
+  // runs the "e2e" project first, then restarts the backend on the real provider and runs
+  // `--project real-llm` alone, with one worker (a real model under parallel load is exactly
+  // what made the old specs flaky -- F94/F95/F103/F117).
+  projects: [
+    {
+      name: "e2e",
+      testIgnore: /real-llm\.spec\.ts$/,
+      grepInvert: /@real-llm/,
+    },
+    {
+      name: "real-llm",
+      testMatch: /real-llm\.spec\.ts$/,
+      grep: /@real-llm/,
+      workers: 1,
+    },
+  ],
 });

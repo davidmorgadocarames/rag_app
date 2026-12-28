@@ -229,28 +229,35 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
     plain FILE-position window would have silently anchored AFTER later real class additions
-    instead of before them. The window slid again since the window last needed updating: the
-    two newest MODEL-CHANGING migrations are now one that adds brand-new ORM classes
-    (`Department`/`UserDepartment`/`DepartmentGrantPending`) and, newer still, one that adds
-    COLUMNS (`prev_hash`/`hash`/`user_id_hmac`) to an EXISTING class (`AuditEvent`) instead of
-    a new class -- the first time this window has landed on that shape. Assertions below are
-    keyed to class/column NAMES, never to a migration's own revision id (that id can be
-    reassigned onto a different number when a merge step renumbers it) -- so a renumber alone
-    never breaks this test; only another later block's migration that ALSO touches
-    `db/models.py` slides the window again, and that future block's own assertions need
-    updating to match, same as this one did."""
+    instead of before them. The window slid again since the window last needed updating: a
+    migration adding brand-new ORM classes (`Department`/`UserDepartment`/
+    `DepartmentGrantPending`) was briefly the second-newest model-touching migration, but two
+    later migrations that BOTH add columns to an ALREADY-mapped class (one adds
+    `hidden_text`/`hidden_text_reasons` to `Chunk`, the other -- this block's own, renumbered
+    onto the former's head -- adds `prev_hash`/`hash`/`user_id_hmac` to `AuditEvent`) are now
+    the two newest, pushing the `Department` migration back OUT of the window -- so the
+    "previous image" now HAS `Department`/`UserDepartment`/`DepartmentGrantPending` again,
+    same "slides forward" pattern as every earlier note above. Assertions below are keyed to
+    class/column NAMES, never to a migration's own revision id (that id can be reassigned onto
+    a different number when a merge step renumbers it) -- so a renumber alone never breaks this
+    test; only another later block's migration that ALSO touches `db/models.py` slides the
+    window again, and that future block's own assertions need updating to match, same as this
+    one did."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    # Older model-touching migrations, still inside the two-wide window -- unchanged here.
+    # Older model-touching migrations, still outside the two-wide window -- unchanged here.
     assert hasattr(old, "Switch")
     assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    # Second-newest model-touching migration: three brand-new classes, none yet in the old model.
-    assert not hasattr(old, "Department")
-    assert not hasattr(old, "UserDepartment")
-    assert not hasattr(old, "DepartmentGrantPending")
-    # Newest model-touching migration: new COLUMNS on the already-existing AuditEvent class,
-    # not a new class -- the old model still has AuditEvent, just without the new columns.
+    # Also outside the window now: the window moved past it (see docstring above).
+    assert hasattr(old, "Department")
+    assert hasattr(old, "UserDepartment")
+    assert hasattr(old, "DepartmentGrantPending")
+    # Second-newest model-touching migration: new COLUMNS on the already-existing Chunk class.
+    assert hasattr(old, "Chunk")
+    assert not hasattr(old.Chunk, "hidden_text")
+    assert not hasattr(old.Chunk, "hidden_text_reasons")
+    # Newest model-touching migration: new COLUMNS on the already-existing AuditEvent class.
     assert hasattr(old, "AuditEvent")
     assert not hasattr(old.AuditEvent, "prev_hash")
     assert not hasattr(old.AuditEvent, "hash")

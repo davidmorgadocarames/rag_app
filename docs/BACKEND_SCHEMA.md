@@ -118,6 +118,8 @@ users 1───∞ query_logs
 | tsv | tsvector | for BM25/keyword (hybrid) |
 | version | text | denormalised from document |
 | effective_date | date | denormalised |
+| hidden_text | boolean, default false | set at ingestion time by the hidden-text detector (invisible/zero-width/bidi text, raw-HTML hiding, PDF contrast/size/CropBox/OCG traps); a soft signal, never a refusal — the chunk is always treated as untrusted regardless of this flag |
+| hidden_text_reasons | text, null | comma-joined opaque reason codes for the flag above; never a copy of the flagged text |
 > Indexes: HNSW/IVFFlat on `embedding`; GIN on `tsv`.
 
 ### conversations
