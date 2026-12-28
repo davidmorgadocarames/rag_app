@@ -857,12 +857,14 @@ k8s_chaos_crash_loop_backoff() {
 # Same detection/heal pair as scripts/k8s/deploy-local.sh's own
 # cnpg_find_unhealable_replica()/cnpg_heal_replica() (kept duplicated, not sourced -- the two
 # scripts have no shared-library file and each already duplicates other small kubectl helpers
-# this way). See that script's comments for the full rationale: the primary is identified only
-# via the Cluster's own `status.currentPrimary`, never a pod-name guess, and is never a heal
-# candidate even if it is the pod with the most restarts.
+# this way), including the SAME bounded current-then-previous-logs retry (see that script's
+# comments for the full rationale): the primary is identified only via the Cluster's own
+# `status.currentPrimary`, never a pod-name guess, and is never a heal candidate even if it is
+# the pod with the most restarts.
 gate_cnpg_find_unhealable_replica() {
   local ns="$1" cluster="$2" min_restarts="${3:-${K8S_CHAOS_HEAL_MIN_RESTARTS:-5}}"
-  local primary pods pod restarts logs
+  local attempts="${K8S_CHAOS_HEAL_DETECT_ATTEMPTS:-3}" poll="${K8S_CHAOS_HEAL_DETECT_POLL:-2}"
+  local primary pods pod restarts logs attempt
   primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
   [ -n "$primary" ] || return 1
   pods="$(kubectl -n "$ns" get pods -l "cnpg.io/cluster=$cluster" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" || return 1
@@ -870,11 +872,19 @@ gate_cnpg_find_unhealable_replica() {
     [ "$pod" = "$primary" ] && continue
     restarts="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="postgres")].restartCount}' 2>/dev/null)" || continue
     [ -n "$restarts" ] && [ "$restarts" -ge "$min_restarts" ] 2>/dev/null || continue
-    logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || continue
-    if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
-      printf '%s\n' "$pod"
-      return 0
-    fi
+    for attempt in $(seq 1 "$attempts"); do
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --previous --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      [ "$attempt" -lt "$attempts" ] && sleep "$poll"
+    done
   done
   return 1
 }
@@ -884,7 +894,8 @@ gate_cnpg_heal_replica() {
   primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
   [ -n "$primary" ] && [ "$pod" != "$primary" ] || return 1
   kubectl -n "$ns" delete pod "$pod" --wait=true >/dev/null 2>&1 || return 1
-  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 || return 1
+  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 \
+    || { echo "  pod $pod was deleted but its PVC could not be deleted -- PVC $pod still exists; delete it by hand before relying on this cluster, or CNPG may recreate the pod bound to the SAME stale data"; return 1; }
 }
 
 # F112 (2026-12-17, k8s-tooling-fix): back-to-back --k8s runs (or a --k8s run right after this

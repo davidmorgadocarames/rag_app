@@ -56,6 +56,7 @@
 # Env (all optional, defaults shown):
 #   CONTROLLER_TIMEOUT=60s   CNPG_TIMEOUT=180s   CNPG_ROLES_TIMEOUT=60s   ROLES_TIMEOUT=120s
 #   MIGRATE_TIMEOUT=120s     ROLLOUT_TIMEOUT=180s   CNPG_HEAL_MIN_RESTARTS=5
+#   CNPG_HEAL_DETECT_ATTEMPTS=3   CNPG_HEAL_DETECT_POLL=2
 set -euo pipefail
 shopt -s nullglob
 
@@ -294,15 +295,25 @@ stage_cnpg() {
 
 # cnpg_find_unhealable_replica NS CLUSTER [MIN_RESTARTS] -- prints the name of a non-primary
 # pod that looks permanently unrecoverable (its postgres container has restarted at least
-# MIN_RESTARTS times AND its recent logs contain pg_rewind's own "could not find common
-# ancestor" failure, the exact signature a diverged replica leaves after repeated failover
-# drills) and returns 0. The primary -- read from the Cluster's own `status.currentPrimary`,
-# never guessed from a pod-name pattern -- is NEVER a candidate, even if it happens to be the
-# pod with the most restarts. Prints nothing and returns 1 if no such pod exists, or if any
-# kubectl read fails (fail-closed: a read we could not trust never triggers a heal attempt).
+# MIN_RESTARTS times AND its logs contain pg_rewind's own "could not find common ancestor"
+# failure, the exact signature a diverged replica leaves after repeated failover drills) and
+# returns 0. The primary -- read from the Cluster's own `status.currentPrimary`, never guessed
+# from a pod-name pattern -- is NEVER a candidate, even if it happens to be the pod with the
+# most restarts. Prints nothing and returns 1 if no such pod exists, or if any kubectl read
+# fails (fail-closed: a read we could not trust never triggers a heal attempt).
+#
+# A pod can be caught transiently Running between two restarts, right after its postgres
+# container started again and before it has failed a second time -- its CURRENT logs are then
+# empty/too fresh to show the signature, even though the restart count already crossed
+# MIN_RESTARTS. Current logs are checked first (the common case: the signature is already
+# there); if not, `--previous` (the just-crashed attempt's own logs) is checked too, since that
+# attempt's failure is what actually produced the current restart count. A short, bounded
+# retry (CNPG_HEAL_DETECT_ATTEMPTS, default 3, CNPG_HEAL_DETECT_POLL seconds apart) covers the
+# remaining gap where neither log is populated yet.
 cnpg_find_unhealable_replica() {
   local ns="$1" cluster="$2" min_restarts="${3:-$CNPG_HEAL_MIN_RESTARTS}"
-  local primary pods pod restarts logs
+  local attempts="${CNPG_HEAL_DETECT_ATTEMPTS:-3}" poll="${CNPG_HEAL_DETECT_POLL:-2}"
+  local primary pods pod restarts logs attempt
   primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
   [ -n "$primary" ] || return 1
   pods="$(kubectl -n "$ns" get pods -l "cnpg.io/cluster=$cluster" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" || return 1
@@ -310,11 +321,19 @@ cnpg_find_unhealable_replica() {
     [ "$pod" = "$primary" ] && continue
     restarts="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="postgres")].restartCount}' 2>/dev/null)" || continue
     [ -n "$restarts" ] && [ "$restarts" -ge "$min_restarts" ] 2>/dev/null || continue
-    logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || continue
-    if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
-      printf '%s\n' "$pod"
-      return 0
-    fi
+    for attempt in $(seq 1 "$attempts"); do
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --previous --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      [ "$attempt" -lt "$attempts" ] && sleep "$poll"
+    done
   done
   return 1
 }
@@ -328,7 +347,8 @@ cnpg_heal_replica() {
   primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
   [ -n "$primary" ] && [ "$pod" != "$primary" ] || return 1
   kubectl -n "$ns" delete pod "$pod" --wait=true >/dev/null 2>&1 || return 1
-  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 || return 1
+  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 \
+    || { log "pod $pod was deleted but its PVC could not be deleted -- PVC $pod still exists; delete it by hand before relying on this cluster, or CNPG may recreate the pod bound to the SAME stale data"; return 1; }
 }
 
 # CNPG_HEALTHY must also handle a replica pg_rewind can never resync on its own: once that
