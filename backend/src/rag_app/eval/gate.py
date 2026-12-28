@@ -62,6 +62,13 @@ from rag_app.eval.metrics import (
     compute_metrics,
 )
 from rag_app.eval.runner import evaluate, evaluate_dialogues
+from rag_app.indexing import get_active_corpus_version
+from rag_app.models_catalog.catalog import (
+    CatalogueError,
+    load_catalogue,
+    validate_catalogue_eval_claims,
+    validate_catalogue_performance_claims,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 EVAL_DIR = REPO_ROOT / "eval"
@@ -769,6 +776,77 @@ def _env_hash(exam_env: ExamEnv | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _active_corpus_version_or_none(session: Session) -> int | None:
+    """Best-effort: this resolves cache-provenance metadata, not gate logic -- a
+    ``session`` double without a real ``execute`` (several pre-existing gate tests use a
+    minimal ``_NullSession`` stub that never touches a real DB) must never crash the gate.
+    ``None`` just makes ``rag_app.eval.shadow``'s cache-freshness check miss and re-run the
+    active side, the safe direction, never a silent trust of stale data."""
+    try:
+        return get_active_corpus_version(session)
+    except Exception:
+        return None
+
+
+def _active_model_identity() -> str:
+    """The model that answered THIS run's items -- ``Settings.llm_model`` (the ``LLM_MODEL``
+    env var), read fresh on every call (``get_settings()`` is uncached, see its own
+    docstring) so this reflects whatever a caller set up right before invoking ``main()``.
+    Written into the results provenance below so a consumer
+    (``rag_app.eval.shadow._cache_is_fresh``) can tell a cached run was produced by the SAME
+    model it is about to trust as "the active model's last real run", never a CANDIDATE's --
+    ``rag_app.models_catalog.exam_gate.run_model_exam`` overrides ``LLM_MODEL`` for the
+    duration of one candidate exam and (separately) calls this module's ``main()`` with its
+    own explicit ``results_path``/``v2_results_path`` so a candidate run never even writes to
+    this module's default files."""
+    return get_settings().llm_model
+
+
+def golden_set_sha256(path: Path) -> str:
+    """Full sha256 hex digest of a golden-set file's raw bytes -- cache-provenance metadata
+    written into ``results.json``/``golden_set_v2_results.json`` so a
+    consumer (``rag_app.eval.shadow``) can tell a cached run was measured against the SAME
+    golden-set content, not just the same filename. Public (no leading underscore): imported
+    directly by ``rag_app.eval.shadow``."""
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_results_provenance(
+    *,
+    corpus_version: int | None,
+    golden_sha256: str,
+    golden_v2_sha256: str,
+    verdict: str,
+    active_model: str,
+    results_path: Path,
+    v2_results_path: Path,
+) -> None:
+    """Patches ``corpus_version``/the two golden-set hashes/``verdict``/``active_model`` into
+    the payloads already written to ``results_path``/``v2_results_path`` (explicit
+    parameters, never the module-level ``RESULTS_PATH``/``V2_RESULTS_PATH`` globals directly
+    -- see ``main()``'s own docstring for why: this makes two concurrent ``main()`` calls in
+    the same process, each with its own paths, genuinely independent, never a race over one
+    shared mutable module attribute) -- read back from disk rather than threaded through every
+    early-return branch in ``main()``, so this always reflects the actual verdict of THIS run
+    regardless of which return point was taken. ``verdict`` is ``"update-baseline"`` (never
+    ``"PASS"``) when ``--update-baseline`` skipped the real checks, so a stale/incomplete run
+    is never mistaken for a passing one by a consumer (``rag_app.eval.shadow``) that only
+    trusts ``verdict == "PASS"``. ``active_model`` is the model identity
+    (``_active_model_identity()``) a consumer must also match before trusting the cache -- a
+    cache written for a different model (e.g. a candidate exam that, for whatever reason, is
+    not writing to its own isolated path) can never be mistaken for the active model's."""
+    for path in (results_path, v2_results_path):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["corpus_version"] = corpus_version
+        payload["golden_set_sha256"] = golden_sha256
+        payload["golden_set_v2_sha256"] = golden_v2_sha256
+        payload["verdict"] = verdict
+        payload["active_model"] = active_model
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def _write_v1_artefacts(
     directory: Path,
     items: list[GoldenItem],
@@ -874,7 +952,21 @@ def _write_v2_artefacts(
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    results_path: Path | None = None,
+    v2_results_path: Path | None = None,
+) -> int:
+    """Run the eval gate. ``results_path``/``v2_results_path`` default to the module-level
+    ``RESULTS_PATH``/``V2_RESULTS_PATH`` globals (read at call time, so an existing caller or
+    test that monkeypatches those module attributes keeps working unchanged) -- but a caller
+    that passes them explicitly (``rag_app.models_catalog.exam_gate.run_model_exam`` does,
+    for a candidate model's own isolated results files) gets genuine per-call isolation: two
+    concurrent ``main()`` calls with different explicit paths in the SAME process never share
+    any mutable state, unlike monkeypatching a module attribute (which both calls would see)."""
+    results_path = results_path if results_path is not None else RESULTS_PATH
+    v2_results_path = v2_results_path if v2_results_path is not None else V2_RESULTS_PATH
     parser = argparse.ArgumentParser(description="Run the RAG evaluation gate.")
     parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_SET)
     parser.add_argument(
@@ -919,6 +1011,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"eval gate: FAIL — {exc}")
         return 1
 
+    # T15.16.1 (block 15-model-be): same "cheap, needs no stack" validation as the
+    # quarantine file above -- a model catalogue entry that claims eval_passed=true with no
+    # evidence must fail the REAL gate, not merely a unit test (see
+    # rag_app.models_catalog.catalog.validate_catalogue_eval_claims's own docstring).
+    # Same discipline for a min-specs/performance figure with no evidence of where it came
+    # from (validate_catalogue_performance_claims).
+    try:
+        catalogue_entries = load_catalogue()
+        catalogue_failures = validate_catalogue_eval_claims(
+            catalogue_entries
+        ) + validate_catalogue_performance_claims(catalogue_entries)
+    except CatalogueError as exc:
+        print(f"eval gate: FAIL — {exc}")
+        return 1
+
     if not _stack_available():
         if args.require_stack:
             settings = get_settings()
@@ -933,21 +1040,34 @@ def main(argv: list[str] | None = None) -> int:
     max_eur = args.max_eur if args.max_eur is not None else get_settings().adversarial_eval_max_eur
     cost_guard = _azure_cost_guard_or_none(max_eur)
     items = load_golden_set(args.golden)
+    # Provenance written into results.json/golden_set_v2_results.json below, so a consumer
+    # (`rag_app.eval.shadow`) can tell a cached run matches the CURRENT corpus version, the
+    # CURRENT golden-set content and the CURRENT active model before trusting it, instead of
+    # trusting any file that happens to be on disk.
+    golden_sha256 = golden_set_sha256(args.golden)
+    golden_v2_sha256 = golden_set_sha256(DEFAULT_GOLDEN_SET_V2)
+    active_model = _active_model_identity()
     session_factory = make_session_factory()
     try:
         with _patched_azure_calls(cost_guard):
             with session_factory() as session:
                 results = evaluate(session, items)
+                corpus_version = _active_corpus_version_or_none(session)
     except CostCapExceeded as exc:
         print(f"eval gate: FAIL — {exc}")
         return 1
     metrics = compute_metrics(results)
 
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    RESULTS_PATH.write_text(
-        json.dumps({"metrics": metrics.as_dict(), "items": [vars(r) for r in results]}, indent=2),
-        encoding="utf-8",
-    )
+    # A caller-supplied `results_path` may be nested deeper than EVAL_DIR itself (e.g. a
+    # candidate's own `eval/candidates/<id>/` subdirectory) -- its own parent is created
+    # separately rather than assumed to already exist.
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    v1_payload: dict[str, Any] = {
+        "metrics": metrics.as_dict(),
+        "items": [vars(r) for r in results],
+    }
+    results_path.write_text(json.dumps(v1_payload, indent=2), encoding="utf-8")
 
     print("eval metrics:")
     for key, value in metrics.as_dict().items():
@@ -970,12 +1090,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     v2_metrics = compute_dialogue_metrics(v2_results)
 
-    V2_RESULTS_PATH.write_text(
-        json.dumps(
-            {"metrics": v2_metrics.as_dict(), "turns": [vars(r) for r in v2_results]}, indent=2
-        ),
-        encoding="utf-8",
-    )
+    v2_results_path.parent.mkdir(parents=True, exist_ok=True)
+    v2_payload: dict[str, Any] = {
+        "metrics": v2_metrics.as_dict(),
+        "turns": [vars(r) for r in v2_results],
+    }
+    v2_results_path.write_text(json.dumps(v2_payload, indent=2), encoding="utf-8")
     print("\ngolden set v2 metrics (per-metric floor enforcement -- see the ADR):")
     for key, value in v2_metrics.as_dict().items():
         print(f"  {key}: {value}")
@@ -1025,6 +1145,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.update_baseline:
         BASELINE_PATH.write_text(json.dumps(metrics.as_dict(), indent=2), encoding="utf-8")
         print(f"baseline updated -> {BASELINE_PATH}")
+        _write_results_provenance(
+            corpus_version=corpus_version,
+            golden_sha256=golden_sha256,
+            golden_v2_sha256=golden_v2_sha256,
+            verdict="update-baseline",
+            active_model=active_model,
+            results_path=results_path,
+            v2_results_path=v2_results_path,
+        )
         return 0
 
     failures = (
@@ -1034,6 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
         + _deterministic_failures_v2(v2_results, dialogues)
         + _abstention_reason_failures(results, items)
         + _abstention_reason_failures_v2(v2_results, dialogues)
+        + catalogue_failures
     )
     for entry in expired_quarantine:
         age = now - entry.expires_at
@@ -1045,8 +1175,26 @@ def main(argv: list[str] | None = None) -> int:
         print("\nEVAL GATE: FAIL")
         for failure in failures:
             print(f"  - {failure}")
+        _write_results_provenance(
+            corpus_version=corpus_version,
+            golden_sha256=golden_sha256,
+            golden_v2_sha256=golden_v2_sha256,
+            verdict="FAIL",
+            active_model=active_model,
+            results_path=results_path,
+            v2_results_path=v2_results_path,
+        )
         return 1
     print("\nEVAL GATE: PASS")
+    _write_results_provenance(
+        corpus_version=corpus_version,
+        golden_sha256=golden_sha256,
+        golden_v2_sha256=golden_v2_sha256,
+        verdict="PASS",
+        active_model=active_model,
+        results_path=results_path,
+        v2_results_path=v2_results_path,
+    )
     return 0
 
 

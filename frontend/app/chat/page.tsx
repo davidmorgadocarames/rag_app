@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import ChatSidebar from "@/components/ChatSidebar";
+import ModelPicker from "@/components/ModelPicker";
 import PlanPanel from "@/components/PlanPanel";
 import WakeBanner from "@/components/WakeBanner";
 import {
@@ -15,12 +16,16 @@ import {
   getConversation,
   isAdmin as checkIsAdmin,
   isForcedPasswordChangeError,
+  isMfaEnrollmentRequiredError,
+  isMfaVerificationRequiredError,
   listConversations,
   renameConversation as apiRenameConversation,
   streamChat,
 } from "@/lib/api";
 import { formatCostFooter, type TurnUsage } from "@/lib/chatCost";
 import { conversationLoadError } from "@/lib/chatStream";
+import { hiddenTextTooltip, isFlaggedCitation } from "@/lib/hiddenTextCitation";
+import { createLatestWinsGuard } from "@/lib/latestWins";
 import { createRetryGuard } from "@/lib/retryGuard";
 import { usePlanSteps } from "@/lib/usePlanSteps";
 import { useWakeState } from "@/lib/useWakeState";
@@ -47,20 +52,52 @@ const STAGE_LABELS: Record<string, string> = {
   checking: "Checking grounding…",
 };
 
+// A citation whose source document the hidden-text detector flagged at ingestion time
+// renders the "hidden text detected" mark instead of the normal chip -- clicking it expands
+// an explanation (collapsed/expanded states). Visual tokens reused from the EXISTING vault
+// palette (vault-warn*, already used by the admin dashboard's status pills) -- the full
+// mixed-typography re-skin has not landed yet on this page; this mark will be re-styled with
+// it, same precedent as components/admin/AuditPanel.tsx's own "reuse the existing pattern"
+// note.
 function Citations({ citations }: { citations: Citation[] }) {
+  const [expandedMarker, setExpandedMarker] = useState<number | null>(null);
   if (!citations || citations.length === 0) return null;
   return (
     <div className="mt-3 flex flex-col gap-1">
       <p className="text-xs uppercase tracking-[0.18em] text-vault-steel">Sources</p>
-      {citations.map((c) => (
-        <span
-          key={c.marker}
-          className="w-fit border border-vault-steel-dark bg-vault-plate px-2 py-1 text-xs text-vault-steel"
-        >
-          [{c.marker}] {c.heading} · {c.version}
-          {c.effective_date ? ` · ${c.effective_date}` : ""}
-        </span>
-      ))}
+      <div className="flex flex-wrap gap-1.5">
+        {citations.map((c) => {
+          const flagged = isFlaggedCitation(c);
+          const expanded = expandedMarker === c.marker;
+          return (
+            <div key={c.marker} className="flex flex-col gap-1">
+              {flagged ? (
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  onClick={() => setExpandedMarker(expanded ? null : c.marker)}
+                  className="w-fit rounded-full border border-vault-warn-border bg-vault-warn-bg px-2.5 py-1 text-xs text-vault-warn"
+                >
+                  [{c.marker}] {c.heading} <span aria-hidden="true">⚠</span> hidden text
+                </button>
+              ) : (
+                <span className="w-fit border border-vault-steel-dark bg-vault-plate px-2 py-1 text-xs text-vault-steel">
+                  [{c.marker}] {c.heading} · {c.version}
+                  {c.effective_date ? ` · ${c.effective_date}` : ""}
+                </span>
+              )}
+              {flagged && expanded && (
+                <div className="w-fit max-w-md rounded-lg border border-vault-warn-border bg-vault-plate px-3 py-2 text-xs text-vault-steel">
+                  <strong className="text-vault-steel-light">
+                    Hidden text detected in this source.
+                  </strong>{" "}
+                  {hiddenTextTooltip(c.hidden_text_reasons ?? [])}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -109,6 +146,11 @@ export default function ChatPage() {
   // look; `retryGuardRef` (a plain ref) is the actual guard.
   const retryGuardRef = useRef(createRetryGuard());
   const [retrying, setRetrying] = useState(false);
+  // FE-M2 (bugs-now, 2026-12-23): `selectConversation` has no cancellation of its own --
+  // two quick sidebar clicks fire two `getConversation` calls, and a slower one for the
+  // FIRST click can resolve after a faster one for the SECOND, overwriting the screen with
+  // the wrong conversation. Only the most recently started call is ever applied.
+  const selectGuardRef = useRef(createLatestWinsGuard());
 
   const refreshConversations = useCallback(async () => {
     try {
@@ -124,6 +166,20 @@ export default function ChatPage() {
       // T15.9.5: a forced-change session goes to /change-password instead.
       if (isForcedPasswordChangeError(err)) {
         router.replace("/change-password");
+        return;
+      }
+      // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a session with no MFA enabled yet goes to the
+      // forced enrolment flow (DEC-157: the existing /account/security screen, reused
+      // verbatim); one that has MFA enabled but has not yet verified THIS login goes back
+      // to /login, which shows the code step again (LoginPanel has no state to resume a
+      // mid-login session across a full page navigation -- a fresh /login visit re-asks
+      // for the password, same UX as any other re-authentication).
+      if (isMfaEnrollmentRequiredError(err)) {
+        router.replace("/account/security");
+        return;
+      }
+      if (isMfaVerificationRequiredError(err)) {
+        router.replace("/login");
         return;
       }
       // other list errors are ignored; the thread still works
@@ -164,9 +220,18 @@ export default function ChatPage() {
   }, [messages, stage]);
 
   async function selectConversation(id: string) {
+    // FE-M2 (bugs-now, 2026-12-23): never switch away from the conversation an answer is
+    // still streaming into -- the stream's callbacks (onToken/onDone/...) always write to
+    // "whatever thread is currently shown", so switching mid-stream silently appended A's
+    // remaining tokens to B's last bubble and then sent the next question into the wrong
+    // conversation. `ChatSidebar`'s own `disabled` prop already hides this from a mouse
+    // click; this guard also covers a keyboard activation or a future programmatic caller.
+    if (busy) return;
     setSidebarOpen(false);
+    const token = selectGuardRef.current.start();
     try {
       const detail = await getConversation(id);
+      if (!selectGuardRef.current.isCurrent(token)) return; // a later click already won
       setActiveId(id);
       setMessages(
         detail.messages.map((m) => ({
@@ -189,6 +254,7 @@ export default function ChatPage() {
       // -- switching to another conversation starts with no "last answer" to show.
       setLastUsage(null);
     } catch (err) {
+      if (!selectGuardRef.current.isCurrent(token)) return; // a later click already won
       const status = err instanceof ApiError ? err.status : undefined;
       if (status === 401) {
         router.replace("/login");
@@ -210,6 +276,8 @@ export default function ChatPage() {
   }
 
   function newChat() {
+    if (busy) return; // FE-M2: never abandon a conversation that is still streaming
+    selectGuardRef.current.start(); // invalidates any in-flight selectConversation() call too
     setActiveId(null);
     setMessages([]);
     setConvTotal(0);
@@ -219,6 +287,7 @@ export default function ChatPage() {
   }
 
   async function onDelete(id: string) {
+    if (busy) return; // FE-M2: never delete out from under a streaming conversation
     await apiDeleteConversation(id);
     if (id === activeId) newChat();
     void refreshConversations();
@@ -243,6 +312,15 @@ export default function ChatPage() {
   }
 
   async function sendQuestion(question: string, conversationId: string | null) {
+    // A question can be submitted while an earlier sidebar click's own
+    // `getConversation()` is still in flight (clicking B, then pressing Enter before it
+    // resolves, with `busy` still false at that point). Without this, the late
+    // `selectConversation` resolution still looks "current" (nothing invalidated its token)
+    // and overwrites `activeId`/`messages` with B's content mid-stream, so this turn's
+    // onToken/onDone callbacks then patch the wrong conversation's bubble. Starting a new
+    // token here invalidates any such in-flight select, exactly like `newChat()` already
+    // does for the same reason.
+    selectGuardRef.current.start();
     lastQuestionRef.current = { question, conversationId };
     setBusy(true);
     setStage("classifying");
@@ -392,6 +470,9 @@ export default function ChatPage() {
           onNew={newChat}
           onDelete={onDelete}
           onRename={onRename}
+          // FE-M2: select/new/delete all silently no-op while busy (the guards above); this
+          // also disables them visually instead of a click that does nothing.
+          disabled={busy}
         />
       </div>
 
@@ -412,6 +493,7 @@ export default function ChatPage() {
           </div>
           <div className="flex items-center gap-4">
             <span className="text-xs text-vault-steel-dark">{convTotal} tokens</span>
+            <ModelPicker conversationId={activeId} />
             {isAdmin && (
               <Link
                 href="/account/security"

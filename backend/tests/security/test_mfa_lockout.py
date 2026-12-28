@@ -110,13 +110,20 @@ def _register_and_login(client: TestClient):  # noqa: ANN201
     return login, creds
 
 
-def _enrol_and_confirm_mfa(client: TestClient, register) -> str:  # noqa: ANN001
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+def _enrol_and_confirm_mfa(client: TestClient, register, password: str) -> str:  # noqa: ANN001
+    """T15.24.2 (ASVS V7.5.1, require_fresh_reauth): ``password`` is the account's OWN
+    current password (``_register_and_login``'s own ``creds["password"]``) -- now required
+    on both calls below."""
+    enroll = client.post(
+        "/account/mfa/enroll",
+        json={"current_password": password},
+        headers=_csrf_header(register),
+    )
     assert enroll.status_code == 200, enroll.text
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": pyotp.TOTP(secret).now(), "current_password": password},
         headers=_csrf_header(register),
     )
     assert confirm.status_code == 200, confirm.text
@@ -277,8 +284,8 @@ def test_step_up_locks_after_the_threshold_and_a_correct_code_is_still_refused(
     refused with 429 BEFORE any code is even checked (fail-fast, same shape as
     ``rag_app.api.auth.login``'s own lockout check)."""
     client = _client()
-    login, _creds = _register_and_login(client)
-    secret = _enrol_and_confirm_mfa(client, login)
+    login, creds = _register_and_login(client)
+    secret = _enrol_and_confirm_mfa(client, login, creds["password"])
 
     for _ in range(MFA_LOCKOUT_THRESHOLD + 1):
         attempt = client.post(
@@ -300,8 +307,8 @@ def test_step_up_locks_after_the_threshold_and_a_correct_code_is_still_refused(
 
 def test_step_up_success_clears_the_lockout_counter(api_env: Engine) -> None:
     client = _client()
-    login, _creds = _register_and_login(client)
-    secret = _enrol_and_confirm_mfa(client, login)
+    login, creds = _register_and_login(client)
+    secret = _enrol_and_confirm_mfa(client, login, creds["password"])
 
     for _ in range(MFA_LOCKOUT_THRESHOLD - 1):  # stays below the threshold on purpose
         attempt = client.post(
@@ -335,12 +342,12 @@ def test_a_different_accounts_mfa_failures_never_lock_this_one(api_env: Engine) 
     session cookie from the jar and fail CSRF validation -- not the scenario this test
     means to drive."""
     client = _client()
-    victim_login, _ = _register_and_login(client)
-    victim_secret = _enrol_and_confirm_mfa(client, victim_login)
+    victim_login, victim_creds = _register_and_login(client)
+    victim_secret = _enrol_and_confirm_mfa(client, victim_login, victim_creds["password"])
 
     attacker_client = _client()
-    attacker_login, _ = _register_and_login(attacker_client)
-    _enrol_and_confirm_mfa(attacker_client, attacker_login)
+    attacker_login, attacker_creds = _register_and_login(attacker_client)
+    _enrol_and_confirm_mfa(attacker_client, attacker_login, attacker_creds["password"])
     for _ in range(MFA_LOCKOUT_THRESHOLD + 5):
         attacker_client.post(
             "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(attacker_login)
@@ -393,8 +400,8 @@ def test_mfa_spraying_across_many_accounts_from_one_ip_is_limited(
 
     statuses = []
     for _ in range(5):
-        login, _creds = _register_and_login(client)
-        _enrol_and_confirm_mfa(client, login)
+        login, creds = _register_and_login(client)
+        _enrol_and_confirm_mfa(client, login, creds["password"])
         attempt = client.post(
             "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(login)
         )

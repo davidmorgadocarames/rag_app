@@ -13,6 +13,13 @@
 import { allowedFeatureRoutes } from "./bffRoutesFeatures.ts";
 import { type Stage } from "./stage.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning. This file's own allow-list is not itself a secret, but it is part of the
+// BFF's trust boundary and must only ever run server-side like every other bff*.ts module.
+if (typeof window !== "undefined") {
+  throw new Error("bffRoutes.ts is server-only and must never run in the browser");
+}
+
 export interface AllowedRoute {
   method: string;
   pattern: RegExp;
@@ -25,6 +32,9 @@ export interface FeatureRoute extends AllowedRoute {
 export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/auth\/register$/ },
   { method: "POST", pattern: /^\/auth\/login$/ },
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): the second step of a login for an account that
+  // already has MFA enabled -- reached only with the cookie /auth/login itself just set.
+  { method: "POST", pattern: /^\/auth\/login\/mfa$/ },
   { method: "POST", pattern: /^\/auth\/logout$/ },
   { method: "GET", pattern: /^\/auth\/me$/ },
   // T12.4.5: POST now (body token), not a GET query param -- a mail scanner pre-fetching

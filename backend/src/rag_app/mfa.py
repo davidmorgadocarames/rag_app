@@ -37,9 +37,10 @@ from dataclasses import dataclass
 
 import pyotp
 from pyotp import utils as _pyotp_utils
-from sqlalchemy import text
+from sqlalchemy import or_, text, update
 from sqlalchemy.orm import Session
 
+from rag_app.db.models import MfaRecoveryCode, UserMfa
 from rag_app.security import hash_token
 
 ISSUER = "SecRAG"
@@ -220,3 +221,67 @@ def hash_recovery_code(code: str) -> str:
     with different casing/spacing still matches -- same convention as every other token in
     this codebase (``rag_app.security.hash_token``)."""
     return hash_token(code.strip().upper().replace("-", ""))
+
+
+# --- anti-replay claims (T15.2.12/DEBT-052) ------------------------------------------------
+# T15.24.1 (asvs-auth-mfa): moved here from ``rag_app.api.admin`` (body unchanged) so
+# ``rag_app.api.auth``'s new ``/auth/login/mfa`` route can reuse the SAME atomic claims --
+# ``rag_app.api.admin`` imports ``CurrentUserDep``/``set_session_cookie``/``set_csrf_cookie``
+# from ``rag_app.api.auth``, so the reverse import (``auth.py`` -> ``admin.py``) would be
+# circular. This module imports neither, so both can import from here.
+
+
+def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool:
+    """X10 (no TOCTOU, DA-12bA-2/DEBT: see ``docs/security/THREAT_MODEL.md`` X10): claims
+    ONE unused recovery code in a SINGLE ``UPDATE ... WHERE used_at IS NULL`` statement --
+    never a SELECT to check ``used_at`` followed by a separate UPDATE. Under READ COMMITTED
+    (Postgres' default), a second concurrent UPDATE targeting the same row blocks on the
+    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
+    already committed -- so at most one caller's ``UPDATE`` ever matches a row, whatever the
+    scheduling. A SELECT-then-UPDATE shape would instead let two transactions both read
+    ``used_at IS NULL`` before either writes, and both then "claim" the same code.
+
+    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
+    -- extracted out of the route handler so a concurrency test
+    (``test_mfa.py::test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through``)
+    exercises the EXACT statement production uses, not a re-typed copy of it. This is the
+    template 12b-B's lockout counters and 12b-C's reset/verify token consume should follow.
+    """
+    claimed = session.execute(
+        update(MfaRecoveryCode)
+        .where(
+            MfaRecoveryCode.user_id == user_id,
+            MfaRecoveryCode.code_hash == hash_recovery_code(code),
+            MfaRecoveryCode.used_at.is_(None),
+        )
+        .values(used_at=dt.datetime.now(dt.UTC))
+    )
+    return claimed.rowcount > 0
+
+
+def claim_totp_step(session: Session, user_id: uuid.UUID, step: int) -> bool:
+    """X10 (no TOCTOU, T15.2.12/DEBT-052): atomically accepts TOTP time-step ``step`` for
+    this account only if it is strictly newer than the last one accepted -- ONE
+    ``UPDATE ... WHERE user_id = :uid AND (last_totp_step IS NULL OR last_totp_step <
+    :step)`` statement, never a SELECT-then-UPDATE (same shape as ``claim_recovery_code``
+    above). Under READ COMMITTED, a second concurrent call for the SAME step blocks on the
+    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
+    already committed (``last_totp_step`` now equals ``step``, so ``last_totp_step < step``
+    is false) -- at most one caller's ``UPDATE`` ever matches, whatever the scheduling. This
+    makes the SAME 6-digit code (same time-step) unacceptable a second time, for
+    ``/account/mfa/confirm``, ``/account/mfa/step-up``, ``/account/mfa/enroll``'s
+    re-enrolment proof and ``/auth/login/mfa`` alike -- all four call this with the step
+    ``rag_app.mfa.verify_totp_code_with_step`` returns, never a re-derived one.
+
+    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
+    -- extracted out of the route handlers for the same reason as ``claim_recovery_code``:
+    a concurrency test exercises the EXACT statement production uses."""
+    claimed = session.execute(
+        update(UserMfa)
+        .where(
+            UserMfa.user_id == user_id,
+            or_(UserMfa.last_totp_step.is_(None), UserMfa.last_totp_step < step),
+        )
+        .values(last_totp_step=step)
+    )
+    return claimed.rowcount > 0

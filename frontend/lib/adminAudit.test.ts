@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { actorCellText, auditNavTag } from "./adminAudit.ts";
+import { actorCellText, auditNavTag, shouldAutoLoadAudit } from "./adminAudit.ts";
 import type { AuditEventOut } from "./api.ts";
 
 function event(partial: Partial<AuditEventOut> & { id: string }): AuditEventOut {
@@ -40,4 +40,27 @@ test("auditNavTag: 'n/a' before the lazily-fetched section has ever loaded (neve
 test("auditNavTag: the real count once loaded, including a genuine zero", () => {
   assert.equal(auditNavTag([]), "0 recent");
   assert.equal(auditNavTag([event({ id: "a" }), event({ id: "b" })]), "2 recent");
+});
+
+test("shouldAutoLoadAudit: fires the very first time the Audit tab is opened", () => {
+  assert.equal(shouldAutoLoadAudit("audit", null, false, null), true);
+});
+
+test("shouldAutoLoadAudit: FE-M3 regression -- a failed fetch must NOT be retried automatically", () => {
+  // Before the fix this was the exact state that re-triggered the effect on every
+  // auditLoading true->false flip: events stays null forever on a persistent 4xx, and
+  // nothing else in the old condition ever became false.
+  assert.equal(shouldAutoLoadAudit("audit", null, false, "Something went wrong."), false);
+});
+
+test("shouldAutoLoadAudit: never fires while a request is already in flight", () => {
+  assert.equal(shouldAutoLoadAudit("audit", null, true, null), false);
+});
+
+test("shouldAutoLoadAudit: never fires once events have already loaded", () => {
+  assert.equal(shouldAutoLoadAudit("audit", [], false, null), false);
+});
+
+test("shouldAutoLoadAudit: never fires outside the audit section", () => {
+  assert.equal(shouldAutoLoadAudit("triage", null, false, null), false);
 });

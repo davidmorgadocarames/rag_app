@@ -320,7 +320,26 @@ check_cnpg_roles_reconciled() {
   done
 }
 
+# No network superuser (user decision): rag can never repair a secrag_* role it did not
+# itself create (see cluster.yaml's comment / the ADR), so this repairs rag's ADMIN on every
+# secrag_* role that already exists -- via a local-socket `kubectl exec` into the CNPG
+# primary, not the network -- before every roles Job run, not just the first one. Also
+# deletes a leftover finished/failed `roles` Job first: `ttlSecondsAfterFinished` eventually
+# cleans one up, but a concurrent block/train on the shared k3d cluster can leave one behind
+# with a different spec, which `kubectl apply` then rejects ("field is immutable").
 stage_roles_job() {
+  log "repair: ROLES_ADMIN"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    "$SCRIPT_DIR/roles-admin-repair.sh" \
+      || fail_closed "$EXIT_ROLES_JOB_FAILED" "ROLES_ADMIN repair failed (see output above)"
+  fi
+
+  log "delete: STALE_ROLES_JOB"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    kubectl -n "$NS" delete job roles --ignore-not-found --wait=true >/dev/null \
+      || fail_closed "$EXIT_ROLES_JOB_FAILED" "could not delete the stale roles Job (see kubectl output above)"
+  fi
+
   local files=()
   if [ "$DRY_RUN" -eq 0 ]; then
     mapfile -t files < <(awk -F: '$2 == "Job" && $3 == "roles" {print $1}' "$render_dir/index.txt")
@@ -329,7 +348,23 @@ stage_roles_job() {
   do_check ROLES_JOB_COMPLETE "$EXIT_ROLES_JOB_FAILED" wait -n "$NS" --for=condition=Complete job/roles --timeout="$ROLES_TIMEOUT"
 }
 
+# Deletes a leftover `migrate` Job first, same pattern and same reason as stage_roles_job()'s
+# STALE_ROLES_JOB delete just above: Job specs are immutable, so `kubectl apply` rejects a
+# re-apply the moment a Job object is already there with a different spec. Unlike `roles`
+# (whose pod normally finishes in seconds), a `migrate` Job whose pod can never start (e.g. the
+# X1 placeholder image on a local cluster, ImagePullBackOff) never reaches a terminal
+# Complete/Failed condition, so `ttlSecondsAfterFinished` never fires and nothing else ever
+# removes it -- every later deploy-local.sh run against the shared k3d cluster then just waits
+# out MIGRATE_TIMEOUT against the SAME stuck object instead of applying its own. Confirmed
+# live: a stale `migrate` Job sat ImagePullBackOff for 95 minutes and fail-closed two unrelated
+# runs before a human deleted it by hand.
 stage_migrate_job() {
+  log "delete: STALE_MIGRATE_JOB"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    kubectl -n "$NS" delete job migrate --ignore-not-found --wait=true >/dev/null \
+      || fail_closed "$EXIT_MIGRATE_JOB_FAILED" "could not delete the stale migrate Job (see kubectl output above)"
+  fi
+
   local files=()
   if [ "$DRY_RUN" -eq 0 ]; then
     mapfile -t files < <(awk -F: '$2 == "Job" && $3 == "migrate" {print $1}' "$render_dir/index.txt")

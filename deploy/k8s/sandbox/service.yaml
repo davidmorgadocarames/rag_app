@@ -1,0 +1,18 @@
+# ClusterIP Service for the sandbox runner (T20.3.1). Reachability is still gated by
+# networkpolicy.yaml's `sandbox-runner-ingress` -- this Service alone does not grant access
+# across namespaces, Kubernetes Services never bypass NetworkPolicy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-runner
+  namespace: secrag-sandbox
+  labels:
+    app.kubernetes.io/name: sandbox-runner
+    app.kubernetes.io/part-of: secrag
+spec:
+  selector:
+    app.kubernetes.io/name: sandbox-runner
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http

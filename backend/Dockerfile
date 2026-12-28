@@ -40,6 +40,22 @@ ENV PYTHONPATH=/app/src
 # (not per-file) so a future feature's own settings module needs no Dockerfile edit either.
 COPY src/rag_app/__init__.py src/rag_app/config.py ./src/rag_app/
 COPY src/rag_app/settings ./src/rag_app/settings
+# T15.11.3 (15-H-containers): never root at run time (same convention as Dockerfile.jobs).
+# The user is created HERE, before the download, and the download itself runs as that user
+# into a cache dir it owns (DA-15-H-containers-1): a `chown -R` after the fact would copy
+# the whole ~2.1-2.3 GB snapshot into a second layer (overlay copy-up) and, placed after
+# `COPY src`, re-run on every commit -- defeating DA-11bC-1's cached download layer. Only
+# $HF_HOME is owned by `secrag`; everything else under /app (src/, migrations/, alembic.ini)
+# stays root-owned and world-readable, so the runtime user cannot rewrite app code even
+# where the root FS is not read-only. HF_HOME lives under /app (never ~/.cache: the user's
+# home is /nonexistent). The compose root FS is read-only with a /tmp tmpfs only -- the
+# offline rerank was confirmed to work that way (its hub/.locks/** lock files already exist
+# from this build step, so no new write is needed at run time; see the block report).
+ENV HF_HOME=/app/.cache/huggingface
+RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin secrag \
+    && mkdir -p "$HF_HOME" \
+    && chown secrag:secrag "$HF_HOME"
+USER 10001
 # ignore_patterns (T11.5.3, 11b block F) excludes redundant weight formats some Hub repos
 # ship alongside safetensors (bge-reranker-base's own repo carries BOTH a 1.1 GB
 # pytorch_model.bin AND a 1.1 GB model.safetensors for the SAME weights, plus an onnx/
@@ -53,10 +69,13 @@ from rag_app.config import get_settings; \
 s = get_settings(); \
 snapshot_download(s.reranker_model, revision=s.reranker_revision, ignore_patterns=['*.bin', '*.h5', '*.ot', '*.msgpack', 'onnx/*', '*.onnx'])"
 
-ENV HF_HUB_OFFLINE=1
+ENV HF_HUB_OFFLINE=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 # The rest of the source tree: changes on nearly every commit, but never invalidates the
-# download layer above (already run, from the smaller COPY).
+# download layer above (already run, from the smaller COPY). COPY ignores USER: these files
+# land root-owned (0:0), readable but not writable by uid 10001 -- never `--chown` them.
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations

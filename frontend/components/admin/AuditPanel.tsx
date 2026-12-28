@@ -19,6 +19,9 @@ import { formatCompletedAt } from "@/lib/adminTime";
 interface AuditPanelProps {
   events: AdminAuditEventsResponse | null;
   loading: boolean;
+  // FE-M3 (bugs-now, 2026-12-23): the last `onRefresh` failure's message, if any -- shown
+  // instead of silently staying on whatever was rendered before (or forever "Refreshing…").
+  error?: string | null;
   onRefresh: () => void;
 }
 
@@ -38,8 +41,12 @@ function Th({ children, right }: { children: React.ReactNode; right?: boolean })
   );
 }
 
-export default function AuditPanel({ events, loading, onRefresh }: AuditPanelProps) {
+export default function AuditPanel({ events, loading, error, onRefresh }: AuditPanelProps) {
   const rows = events?.events ?? [];
+  // A soft signal, rendered in its OWN labelled block -- never merged into the dashboard's
+  // "Active alerts" incidents banner (a separate component elsewhere), so a reader can never
+  // mistake telemetry for a real incident.
+  const telemetry = events?.telemetry ?? [];
 
   return (
     <section
@@ -65,6 +72,33 @@ export default function AuditPanel({ events, loading, onRefresh }: AuditPanelPro
       >
         {loading ? "Refreshing…" : "Refresh"}
       </button>
+
+      {error && (
+        <p data-testid="audit-error" role="alert" className="text-xs text-vault-danger-text">
+          {error}
+        </p>
+      )}
+
+      {telemetry.length > 0 && (
+        <div
+          data-testid="audit-telemetry"
+          aria-label="Audit telemetry (soft signal, never a block)"
+          className="flex flex-col gap-1 rounded-admin-btn border border-vault-steel-dark bg-vault-surface-raised p-2.5"
+        >
+          <span className="text-xs tracking-[0.1em] text-vault-text-muted">
+            TELEMETRY &middot; SOFT SIGNAL, NEVER A BLOCK
+          </span>
+          {telemetry.map((t) => (
+            <p
+              key={t.code}
+              data-testid="audit-telemetry-entry"
+              className="text-xs text-vault-text-strong"
+            >
+              {t.message}
+            </p>
+          ))}
+        </div>
+      )}
 
       <div className="overflow-x-auto">
         <table className="w-full min-w-[640px] border-collapse text-left text-sm">

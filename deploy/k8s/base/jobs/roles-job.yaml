@@ -5,12 +5,14 @@
 # ConfigMap generated in kustomization.yaml (keys: roles.sql, apply_roles.sh,
 # scram_verifier.pl), so there is only ever one copy of each file.
 #
-# KNOWN BOUNDARY (DEC-051, self-reported per the orchestrator's instruction, see the ADR): this
-# Job packages TODAY's db/roles.sql, which only has `secrag_purger`/`secrag_backup` (NOLOGIN by
-# default). Phase 15's restricted app role + retention role + grants land in db/roles.sql only
-# at 15-P -- this Job will start applying them automatically the day that file changes (it reads
-# the repo's own db/roles.sql at kustomize-build time, nothing hardcoded), but the Phase-15
-# hardening itself is not yet in this cluster's roles.
+# This Job always runs TODAY's db/roles.sql as-is (it reads the repo's own file at
+# kustomize-build time, nothing hardcoded) -- `secrag_app`/`secrag_retention` already live
+# there alongside `secrag_purger`/`secrag_backup`. `SECRAG_APP_PASSWORD` below is wired the same
+# optional way as the other passwords, and `app-secrets` now carries that key sealed (committed
+# ciphertext, human-only seal step, no agent reads/prints real credential material) -- what is
+# still pending is a cluster apply + smoke showing `secrag_app` actually gets LOGIN from it;
+# `deploy/k8s/base/backend/deployment.yaml`'s `DATABASE_URL` already points at the
+# least-privilege key name.
 #
 # Must run and complete BEFORE the migrate Job (ALTER DEFAULT PRIVILEGES must be set by the
 # OWNER role before any table is created) and before the backend Deployment is rolled out.
@@ -19,6 +21,21 @@
 # Job, then the apps -- the same "images -> migrate Job -> apps -> Jobs" order X1 already uses
 # for the Azure CD pipeline. Fail-closed: deploy-local.sh exits non-zero (never reaching the
 # migrate/apps stages) if this Job does not Complete in time.
+#
+# Connects as `rag` (the cluster owner, same credential as every other target -- X12), never
+# as a network superuser (user decision: no network superuser, even via a cluster-only
+# Secret). If `rag` ever lacks ADMIN on an already-existing secrag_* role -- see the ADR for
+# why that can happen and why rag alone can never repair it -- scripts/k8s/deploy-local.sh
+# runs scripts/k8s/roles-admin-repair.sh right before this Job on every deploy, re-asserting
+# rag's ADMIN via a local-socket `kubectl exec` into the primary pod (never the network).
+#
+# activeDeadlineSeconds: 300 (5 min). Hard k8s-level cap on the POD's own running time
+# (separate from deploy-local.sh's own `kubectl wait --timeout`, ROLES_TIMEOUT, default 120s):
+# applying db/roles.sql is a handful of CREATE ROLE/GRANT statements with no table scan, so a
+# real run finishes in seconds -- 5 min already leaves a wide margin for a slow/contended node,
+# while still failing a pod stuck on a bad image (ImagePullBackOff) instead of running forever
+# and blocking the next deploy-local.sh run on the shared cluster (same root cause this block
+# fixes for the `migrate` Job, see migrate-job.yaml).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -29,6 +46,7 @@ metadata:
     app.kubernetes.io/part-of: secrag
 spec:
   backoffLimit: 0
+  activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
@@ -59,6 +77,12 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: SECRAG_BACKUP_PASSWORD
+                  optional: true
+            - name: SECRAG_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: SECRAG_APP_PASSWORD
                   optional: true
           resources:
             requests:
