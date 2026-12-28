@@ -30,6 +30,11 @@ class CitationOut(BaseModel):
     heading: str
     version: str
     effective_date: str | None
+    # New, optional-shaped fields (default falsy) -- an older stored message's decrypted
+    # payload has neither key, same backwards compatibility convention as
+    # ``MessageOut.abstention_reason``.
+    hidden_text: bool = False
+    hidden_text_reasons: list[str] = []
 
 
 class RegisterRequest(StrictModel):
@@ -308,6 +313,12 @@ class MeFeatureOut(BaseModel):
     id: str
     name: str
     rollout: str  # "off" | "percentage" | "groups" | "on" (rag_app.rollout.RolloutMode)
+    # `rag_app.rollout.is_enabled_for` computed for
+    # THIS caller, server-side -- never derived from `rollout` alone on the client (a
+    # "percentage"/"groups" row needs the caller's own id/role/departments, which the
+    # frontend never has a second copy of). `frontend/lib/features.ts`'s `isFeatureVisible`
+    # reads this field directly.
+    enabled_for_me: bool
 
 
 class MeFeaturesResponse(BaseModel):
@@ -452,6 +463,10 @@ class AuditEventOut(BaseModel):
 
 class AdminAuditEventsResponse(BaseModel):
     events: list[AuditEventOut]
+    # Soft signals only, kept separate from the `alerts` list AdminAlertsResponse/
+    # AdminFeaturesResponse carry (the dashboard's incident banner) -- same `AdminAlertOut`
+    # shape, reused rather than a second, parallel model.
+    telemetry: list[AdminAlertOut] = []
 
 
 class ErasureActionResponse(BaseModel):

@@ -221,21 +221,30 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     the two newest MODEL-CHANGING migrations add, so the INSERT/SELECT test below is a real
     proof, not a no-op that would pass regardless of what those migrations did.
 
-    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha`: some
-    migrations are "ormless" (raw SQL only, no `db.models` class, see each such migration's
-    own docstring for why) -- the window this assertion anchors on always skips those, so it
-    always lands right before the two NEWEST migrations that actually touched
-    `db/models.py`, whatever file-position gap an ormless migration in between would
-    otherwise introduce. The two newest model-touching migrations today add the
-    `departments`/`user_departments`/`department_grants_pending` tables and a new column on
-    the pre-existing `signup_invites` table; this assertion slides forward (via that
-    function) every time a later block's migration actually touches `db/models.py`; a
-    future such block's own assertions need updating to match, same as this update did."""
+    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
+    17-A, DA-17-A-1/DA-17-A-2): some migrations are "ormless" (raw SQL only, no `db.models`
+    class, see each such migration's own docstring for why) -- the window this assertion
+    anchors on always skips those, so it always lands right before the two NEWEST migrations
+    that actually touched `db/models.py`, whatever file-position gap an ormless migration in
+    between would otherwise introduce.
+
+    Slides forward once more at this merge: two blocks each added their own model-touching
+    migration on top of the same prior head, renumbered onto one another at merge time. The
+    two newest model-touching migrations are now the one adding `chunks.hidden_text`/
+    `hidden_text_reasons` and this block's own `signup_invites.department_id`; `Department`/
+    `UserDepartment`/`DepartmentGrantPending` (added earlier, by the migration that was the
+    newest before either of these landed) drop out of the window and are therefore already
+    present on the "previous image", same "slides forward" pattern as every earlier note
+    above; this assertion slides forward again (via that function) every time a later
+    block's migration actually touches `db/models.py`."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
+    assert hasattr(old, "Switch")
+    assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    assert not hasattr(old, "Department")
-    assert not hasattr(old, "UserDepartment")
+    assert hasattr(old, "Department")
+    assert hasattr(old, "UserDepartment")
+    assert "hidden_text" not in old.Chunk.__table__.columns
     assert "department_id" not in old.SignupInvite.__table__.columns
 
 

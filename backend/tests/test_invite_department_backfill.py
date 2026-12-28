@@ -1,11 +1,14 @@
-"""Migration ``0025_invite_department``'s own backfill: every pre-existing
-``signup_invites`` row -- open or closed -- gets the placeholder (``is_demo``) department,
-never a revoke and never a guess derived from the creating admin's own membership.
+"""This block's own ``invite_department`` migration and its own backfill: every
+pre-existing ``signup_invites`` row -- open or closed -- gets the placeholder (``is_demo``)
+department, never a revoke and never a guess derived from the creating admin's own
+membership.
 
-Seeds rows directly against the schema as it stood right before 0025 (migrated only to
-0024_departments) on a throwaway database this file creates and drops itself -- never the
-session-scoped ``db_url`` harness database (``conftest.py``), which is already migrated past
-0025 by the time any test body runs, so it could never show the backfill actually happening."""
+Seeds rows directly against the schema as it stood right before this migration (migrated
+only to ``0024_departments``, unaffected by this migration's own renumbering onto whatever
+`next`'s actual head is at merge time) on a throwaway database this file creates and drops
+itself -- never the session-scoped ``db_url`` harness database (``conftest.py``), which is
+already migrated past this one by the time any test body runs, so it could never show the
+backfill actually happening."""
 
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ def _migrate_to(url: URL, revision: str) -> None:
 @pytest.fixture()
 def pre_0025_db(admin_url: URL) -> Iterator[tuple[URL, Engine]]:
     """A throwaway database migrated only up to ``0024_departments`` -- the schema right
-    before this block's own ``0025``."""
+    before this block's own ``invite_department`` migration."""
     url = create_database(admin_url)
     engine = create_engine(url, future=True)
     try:

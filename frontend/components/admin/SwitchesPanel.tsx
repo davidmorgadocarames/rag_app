@@ -128,7 +128,7 @@ function SwitchRow({ record, onChanged }: { record: AdminSwitchOut; onChanged: (
         <StatusBadge
           testId={`switch-enforced-${record.switch_id}`}
           tone={enforcedTone(record.enforced)}
-          label={enforcedLabel(record.enforced)}
+          label={enforcedLabel(record.enforced, record.category)}
         />
       </td>
       <td className="border-b border-vault-row-divider px-1.5 py-2.5 text-vault-text-muted">

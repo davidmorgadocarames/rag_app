@@ -34,6 +34,11 @@ export interface Citation {
   heading: string;
   version: string;
   effective_date: string | null;
+  // The hidden-text detector flagged this source's document at ingestion time --
+  // default-falsy so an older stored turn (neither key present) renders as a normal,
+  // unflagged citation.
+  hidden_text?: boolean;
+  hidden_text_reasons?: string[];
 }
 
 export interface ChatResponse {
@@ -572,6 +577,9 @@ export interface AuditEventOut {
 
 export interface AdminAuditEventsResponse {
   events: AuditEventOut[];
+  // Soft signals, kept out of the `alerts` (incidents) list on purpose -- same
+  // `AdminAlertOut` shape, a separate array.
+  telemetry?: AdminAlertOut[];
 }
 
 export interface ErasureActionResponse {
