@@ -463,6 +463,10 @@ class AuditEventOut(BaseModel):
 
 class AdminAuditEventsResponse(BaseModel):
     events: list[AuditEventOut]
+    # Soft signals only, kept separate from the `alerts` list AdminAlertsResponse/
+    # AdminFeaturesResponse carry (the dashboard's incident banner) -- same `AdminAlertOut`
+    # shape, reused rather than a second, parallel model.
+    telemetry: list[AdminAlertOut] = []
 
 
 class ErasureActionResponse(BaseModel):
