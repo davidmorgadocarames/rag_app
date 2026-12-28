@@ -217,34 +217,34 @@ def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path
 
 
 def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> None:
-    """Not a vacuous check: the old model genuinely does not know about the tables the two
-    newest model-touching migrations add, so the INSERT/SELECT test below is a real proof,
-    not a no-op that would pass regardless of what those migrations did.
+    """Not a vacuous check: the old model genuinely does not know about the tables/columns
+    the two newest model-touching migrations add, so the INSERT/SELECT test below is a real
+    proof, not a no-op that would pass regardless of what those migrations did.
 
     Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha`: some
     migrations are "ormless" (raw SQL only, no `db.models` class), so the plain
     FILE-position window would silently anchor AFTER a later migration's real class
-    additions instead of before them. The two newest model-touching migrations today are,
-    newest first: one that touches `db/models.py` only to add a COLUMN to an EXISTING class
-    (``DataExport``) rather than a new class -- the helper still counts it as
-    "model-touching" because it changed the file, even though there is no new class name to
-    assert against for it specifically -- and, just before it, one that adds three new
-    top-level classes for a department-style grouping/membership feature (``Department``,
-    ``UserDepartment``, ``DepartmentGrantPending``), which alone proves the gap is
-    non-vacuous. Because the window now starts right before THAT migration instead of
-    before the older one that originally added ``DataExport``/``RequestLog``, the
-    previous-image model has both of those again (the window keeps sliding the same way
-    every time a new migration touches `db/models.py`) -- whoever adds the next such
-    migration needs to re-derive which two are now newest and update these assertions to
-    match, the same way this one did."""
+    additions instead of before them. The two newest model-touching migrations today both
+    touch `db/models.py` only to add a COLUMN to an EXISTING class -- one adds a boolean flag
+    to ``Chunk``, the other (the newest) adds a session-binding column to ``DataExport`` --
+    neither adds a brand-new top-level class the way earlier entries in this window's history
+    did, so the non-vacuousness proof below checks the two actually-changed classes at the
+    column level instead of checking a whole class for absence. The "previous image" predates
+    both, so it still has every class ever added earlier (``Switch``, ``DataExport``,
+    ``RequestLog``, ``Department``, ``UserDepartment``, ``DepartmentGrantPending``) -- only
+    the two newest columns are genuinely missing. Whoever adds the next migration that
+    touches `db/models.py` needs to re-derive which two are now newest and update these
+    assertions to match, the same way this one did."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
     assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    assert not hasattr(old, "Department")
-    assert not hasattr(old, "UserDepartment")
-    assert not hasattr(old, "DepartmentGrantPending")
+    assert hasattr(old, "Department")
+    assert hasattr(old, "UserDepartment")
+    assert hasattr(old, "DepartmentGrantPending")
+    assert not hasattr(old.Chunk, "hidden_text")
+    assert not hasattr(old.DataExport, "session_hash")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
