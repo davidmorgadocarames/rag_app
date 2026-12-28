@@ -1986,6 +1986,7 @@ def test_answer_question_stream_still_answers_normally_and_appends_the_notice(
         router_output, [["Use ", "prepared ", "statements [1]."], ["GROUNDED"]]
     )
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
 
     events = list(
         generation.answer_question_stream(
