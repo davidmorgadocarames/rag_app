@@ -88,9 +88,19 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200, login.text
     csrf = _csrf_header(login)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    # ASVS V7.5.1 (require_fresh_reauth): both enrol and confirm also need the account's
+    # current password -- a session cookie + CSRF token alone is no longer enough (see
+    # schemas.MfaEnrollRequest/MfaConfirmRequest).
+    enroll = client.post(
+        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
+    )
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    confirm = client.post(
+        "/account/mfa/confirm",
+        json={"current_password": password, "code": pyotp.TOTP(secret).now()},
+        headers=csrf,
+    )
+    assert confirm.status_code == 200, confirm.text
     totp = pyotp.TOTP(secret)
     next_code = totp.at(dt.datetime.now() + dt.timedelta(seconds=totp.interval))
     step_up = client.post("/account/mfa/step-up", json={"code": next_code}, headers=csrf)
@@ -270,12 +280,23 @@ def _register_and_login(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> 
     return login, creds
 
 
-def _lock_the_account(client: TestClient, login) -> tuple[str, dict[str, str]]:  # noqa: ANN001
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(login))
-    secret = enroll.json()["secret"]
-    client.post(
-        "/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=_csrf_header(login)
+def _lock_the_account(
+    client: TestClient, login, password: str  # noqa: ANN001
+) -> tuple[str, dict[str, str]]:
+    # ASVS V7.5.1 (require_fresh_reauth): both enrol and confirm also need the account's
+    # current password (see schemas.MfaEnrollRequest/MfaConfirmRequest).
+    enroll = client.post(
+        "/account/mfa/enroll",
+        json={"current_password": password},
+        headers=_csrf_header(login),
     )
+    secret = enroll.json()["secret"]
+    confirm = client.post(
+        "/account/mfa/confirm",
+        json={"current_password": password, "code": pyotp.TOTP(secret).now()},
+        headers=_csrf_header(login),
+    )
+    assert confirm.status_code == 200, confirm.text
     for _ in range(MFA_LOCKOUT_THRESHOLD + 1):
         attempt = client.post(
             "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(login)
@@ -300,8 +321,8 @@ def test_mfa_lockout_still_returns_429_when_the_audit_write_fails(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _client()
-    login, _creds = _register_and_login(client, monkeypatch)
-    secret, csrf = _lock_the_account(client, login)
+    login, creds = _register_and_login(client, monkeypatch)
+    secret, csrf = _lock_the_account(client, login, creds["password"])
 
     _break_audit_write_for(monkeypatch, audit.EVENT_MFA_LOCKOUT)
     locked = client.post(
@@ -327,8 +348,8 @@ def test_mfa_lockout_writes_the_audit_row_when_the_db_is_fine(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _client()
-    login, _creds = _register_and_login(client, monkeypatch)
-    secret, csrf = _lock_the_account(client, login)
+    login, creds = _register_and_login(client, monkeypatch)
+    secret, csrf = _lock_the_account(client, login, creds["password"])
 
     before = _count_events(api_env, audit.EVENT_MFA_LOCKOUT)
     locked = client.post(
