@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
@@ -12,6 +13,11 @@ from rag_app.eval.dataset import Dialogue, GoldenItem, PreparedReply
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult, looks_like_clarifying_question
 from rag_app.eval.trace import build_retrieval_trace
 from rag_app.llm import ChatClient, Message, OllamaChat, SchemaT, Usage, make_chat_client
+
+if TYPE_CHECKING:
+    # Type-only: `reranking`/`retrieval` are imported lazily at call sites below (existing
+    # convention in this module), never at module load time.
+    from rag_app.retrieval import RetrievedChunk
 
 
 def _doc_slug(chunk_uid: str) -> str:
@@ -354,7 +360,7 @@ def evaluate_dialogues(
             # ambiguous/off_topic) -- only the real `retrieve()` branch reassigns this;
             # `build_retrieval_trace` below then sees an empty-but-present trace row
             # instead of crashing/omitting the turn.
-            chunks: list = []
+            chunks: list[RetrievedChunk] = []
 
             # Block `coverage-followup-eval`: the FOURTH entry point for the deterministic
             # "what is left to explain?" short-circuit (`generation._coverage_followup_answer`,

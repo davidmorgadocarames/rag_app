@@ -26,7 +26,7 @@ import argparse
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 from sqlalchemy.orm import Session
@@ -35,6 +35,12 @@ from rag_app.config import get_settings
 from rag_app.db.session import make_session_factory
 from rag_app.eval.dataset import DEFAULT_GOLDEN_SET, REPO_ROOT, GoldenItem, load_golden_set
 from rag_app.llm import ChatClient, OllamaChat
+
+if TYPE_CHECKING:
+    # Type-only: `generation`/`reranking` are imported lazily inside
+    # `check_item_determinism` below, never at module load time.
+    from rag_app.generation import Answer
+    from rag_app.retrieval import RetrievedChunk
 
 REPORT_PATH = REPO_ROOT / "eval" / "determinism_check.json"
 
@@ -75,11 +81,11 @@ class ItemDeterminism:
         }
 
 
-def _ranking(chunks: list) -> tuple[str, ...]:
+def _ranking(chunks: list[RetrievedChunk]) -> tuple[str, ...]:
     return tuple(c.chunk_uid for c in chunks)
 
 
-def _cited_set(answer) -> frozenset:
+def _cited_set(answer: Answer) -> frozenset[str]:
     return frozenset(c.chunk_uid for c in answer.citations)
 
 
@@ -106,11 +112,19 @@ def check_item_determinism(
 
     rankings: list[tuple[str, ...]] = []
     answers: list[str] = []
-    citation_sets: list[frozenset] = []
+    citation_sets: list[frozenset[str]] = []
     try:
         for _ in range(RUNS):
+            # `session` is `Session | None` here only so this module's own tests can call it
+            # with `None` (they monkeypatch `retrieve` itself, so the real value never
+            # matters at runtime); the real CLI entry point (`main`, below) always passes a
+            # genuine `Session`. `retrieve`'s own signature requires a non-optional `Session`.
             chunks = retrieve(
-                session, item.question, reranker=reranker, top_n=top_n, version=item.version
+                cast(Session, session),
+                item.question,
+                reranker=reranker,
+                top_n=top_n,
+                version=item.version,
             )
             rankings.append(_ranking(chunks))
             answer = answer_from_chunks(chat, item.question, chunks)
