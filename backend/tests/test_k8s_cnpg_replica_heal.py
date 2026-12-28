@@ -1,10 +1,9 @@
-"""CNPG replica self-heal (DEC-228 item 4): a replica pg_rewind can never resync on its own
-(seen live after repeated failover drills under load -- the orchestrator's by-hand recovery is
-recorded in the RELAY evidence this block was opened from) must be detected on its own specific
-signature -- the postgres container restarting repeatedly AND its logs showing pg_rewind's own
-"could not find common ancestor" failure, never just "a restart happened" -- and re-cloned (its
-pod + PVC deleted so CNPG rebuilds it from the primary) exactly once, rather than fail-closing
-every later ``--k8s`` run until someone repairs it by hand.
+"""CNPG replica self-heal: a replica pg_rewind can never resync on its own (seen live after
+repeated failover drills under load, requiring a manual recovery) must be detected on its own
+specific signature -- the postgres container restarting repeatedly AND its logs showing
+pg_rewind's own "could not find common ancestor" failure, never just "a restart happened" -- and
+re-cloned (its pod + PVC deleted so CNPG rebuilds it from the primary) exactly once, rather than
+fail-closing every later ``--k8s`` run until someone repairs it by hand.
 
 Both call sites get the same detection/heal behaviour: ``scripts/k8s/deploy-local.sh``'s own
 ``CNPG_HEALTHY`` wait (``stage_cnpg`` -> ``check_cnpg_healthy_with_heal``, exercised here via the
@@ -202,8 +201,8 @@ def test_deploy_local_heal_delete_failure_fails_closed(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------------------------------------
 # scripts/gate.sh -- k8s_wait_cnpg_healthy_before_drill(), via --k8s-wait-cnpg-healthy
-# (same shape as the pre-existing F112 tests in test_gate_script.py, extended with the replica
-# list/restart-count/logs/delete cases this block adds).
+# (same shape as the pre-existing pre-drill-healthy tests in test_gate_script.py, extended here
+# with the replica list/restart-count/logs/delete cases the heal behaviour adds).
 # ---------------------------------------------------------------------------------------------
 
 

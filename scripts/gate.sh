@@ -854,7 +854,7 @@ k8s_chaos_crash_loop_backoff() {
   fi
 }
 
-# cnpg-replica-heal: same detection/heal pair as scripts/k8s/deploy-local.sh's own
+# Same detection/heal pair as scripts/k8s/deploy-local.sh's own
 # cnpg_find_unhealable_replica()/cnpg_heal_replica() (kept duplicated, not sourced -- the two
 # scripts have no shared-library file and each already duplicates other small kubectl helpers
 # this way). See that script's comments for the full rationale: the primary is identified only
@@ -898,12 +898,12 @@ gate_cnpg_heal_replica() {
 # state"` AND `readyInstances == instances` (>0) before ever touching the primary; refuses with
 # a clear, specific message instead of proceeding into a misleading drill failure.
 #
-# cnpg-replica-heal: if the wait never succeeds because one replica has diverged beyond
-# pg_rewind's own ability to resync (its postgres container keeps restarting AND its logs show
-# pg_rewind's "could not find common ancestor" failure -- RELAY evidence: this left every LATER
-# --k8s run failing here, not just the one drill that caused it), re-clone that one replica
-# (delete its pod+PVC, never the primary) ONCE and keep waiting -- rather than fail-closing on
-# every subsequent --k8s run until someone repairs it by hand.
+# If the wait never succeeds because one replica has diverged beyond pg_rewind's own ability to
+# resync (its postgres container keeps restarting AND its logs show pg_rewind's "could not find
+# common ancestor" failure -- confirmed live: this leaves every LATER --k8s run failing here, not
+# just the one drill that caused it), re-clone that one replica (delete its pod+PVC, never the
+# primary) ONCE and keep waiting -- rather than fail-closing on every subsequent --k8s run until
+# someone repairs it by hand.
 k8s_wait_cnpg_healthy_before_drill() {
   # Overridable only for the test re-entrant entry point below (--k8s-wait-cnpg-healthy) --
   # a real run always uses the 300s/5s/5-restarts defaults.

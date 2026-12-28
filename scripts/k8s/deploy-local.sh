@@ -449,10 +449,9 @@ main() {
         exit 0
         ;;
       --check-cnpg-healthy)
-        # Test-only re-entrant entry point (cnpg-replica-heal): exercises
-        # check_cnpg_healthy_with_heal() directly against a stubbed `kubectl` on PATH, no
-        # cluster/kustomize/render_dir needed. DRY_RUN stays 0 so the real (stubbed) kubectl
-        # path runs.
+        # Test-only re-entrant entry point: exercises check_cnpg_healthy_with_heal() directly
+        # against a stubbed `kubectl` on PATH, no cluster/kustomize/render_dir needed. DRY_RUN
+        # stays 0 so the real (stubbed) kubectl path runs.
         check_cnpg_healthy_with_heal
         exit $?
         ;;
