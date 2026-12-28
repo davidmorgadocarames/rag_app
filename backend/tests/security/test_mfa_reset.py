@@ -380,9 +380,12 @@ def _mk_admin(engine: Engine) -> _AdminRef:
         return _AdminRef(id=user.id, email=user.email)
 
 
-def test_is_last_remaining_admin_reflects_the_live_admin_count(db_engine: Engine) -> None:
+def test_is_last_remaining_admin_reflects_the_live_admin_count(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from rag_app.mfa_reset import is_last_remaining_admin
 
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     _retire_every_live_admin(db_engine)
     sole = _mk_admin(db_engine)
     with Session(db_engine) as session:
@@ -397,7 +400,10 @@ def test_is_last_remaining_admin_reflects_the_live_admin_count(db_engine: Engine
         assert is_last_remaining_admin(session, session.get(User, non_admin_id)) is False
 
 
-def test_an_expired_awaiting_approval_request_cannot_be_approved(db_engine: Engine) -> None:
+def test_an_expired_awaiting_approval_request_cannot_be_approved(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     approver = _mk_admin(db_engine)
     target = _mk_admin(db_engine)
@@ -420,7 +426,10 @@ def test_an_expired_awaiting_approval_request_cannot_be_approved(db_engine: Engi
         assert refreshed is not None and refreshed.status == "cancelled"
 
 
-def test_an_already_resolved_request_cannot_be_approved_twice(db_engine: Engine) -> None:
+def test_an_already_resolved_request_cannot_be_approved_twice(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     approver_a = _mk_admin(db_engine)
     approver_b = _mk_admin(db_engine)
@@ -442,7 +451,10 @@ def test_an_already_resolved_request_cannot_be_approved_twice(db_engine: Engine)
             )
 
 
-def test_an_open_request_cannot_be_duplicated(db_engine: Engine) -> None:
+def test_an_open_request_cannot_be_duplicated(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     target_id = _make_live_user(db_engine)
     with Session(db_engine) as session:
@@ -460,9 +472,12 @@ def test_an_open_request_cannot_be_duplicated(db_engine: Engine) -> None:
             )
 
 
-def test_mid_wait_login_session_is_still_revoked_at_execute(db_engine: Engine) -> None:
+def test_mid_wait_login_session_is_still_revoked_at_execute(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Edge case (brief refresh §3): the target logs in DURING the wait -- the new session
     is queried live, at execute time, not from a snapshot taken at request time."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     target_id = _make_live_user(db_engine)
     with Session(db_engine) as session:
@@ -488,10 +503,13 @@ def test_mid_wait_login_session_is_still_revoked_at_execute(db_engine: Engine) -
         )
 
 
-def test_target_becoming_last_admin_mid_flight_defers_execution(db_engine: Engine) -> None:
+def test_target_becoming_last_admin_mid_flight_defers_execution(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Brief refresh §3: the EXECUTE step re-checks last-admin status too, not just the
     state captured at request time -- the row is left ``waiting`` (retried later), never
     silently executed against the now-sole admin."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     _retire_every_live_admin(db_engine)  # a clean slate: target must end up the ONLY admin
     requester = _mk_admin(db_engine)
     target = _mk_admin(db_engine)
@@ -562,12 +580,15 @@ def test_break_glass_cli_resets_the_last_admin_and_is_idempotent(
     assert sent == [email]
 
 
-def test_self_approval_check_compares_admin_identity_not_a_session(db_engine: Engine) -> None:
+def test_self_approval_check_compares_admin_identity_not_a_session(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Self-request-then-external-approval edge case (brief refresh §3): the
     ``approving_admin_id == requesting_admin_id`` check is a direct id comparison, so a
     SECOND session for the SAME admin account cannot approve its own request either. Uses
     an ADMIN target (needs approval at all -- a non-admin target's request skips straight
     to ``waiting``, never reaching ``approve_request`` in the first place)."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     target = _mk_admin(db_engine)
     with Session(db_engine) as session:
@@ -633,7 +654,9 @@ def test_cancel_an_unknown_request_is_404(api_env: Engine) -> None:
 
 def test_cancel_an_already_executed_request_is_409_not_a_silent_success(
     db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     requester = _mk_admin(db_engine)
     canceller = _mk_admin(db_engine)
     target_id = _make_live_user(db_engine)
