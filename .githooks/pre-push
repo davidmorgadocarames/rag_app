@@ -32,20 +32,39 @@
 # deploy/k8s changes that `next` already carries but `main` doesn't have yet. Everything else
 # (including a push to `main`) keeps diffing against `main`.
 #
-# 2026-12-10 incident (DEBT-079 fix, AZ-freeze-fix): creating a new ref (branch/tag) that
-# points at a commit ALREADY ON a known remote-tracking ref -- e.g. freezing branch `azure`
-# at an old `main` commit (DEC-098) -- used to re-run TODAY's gate against YESTERDAY's code,
-# which can legitimately fail checks that old commit was never written to satisfy (it blocked
-# publishing the frozen ref). `sha_known_on_remote()` below skips the gate (and the --k8s
-# check) for exactly that case: a commit that is itself, or is an ancestor of, some ref already
-# under `refs/remotes/origin/*` (known from the last fetch of OUR OWN trusted push remote --
-# this hook never fetches). Scoped to `origin` only (DA-AZ-freeze-fix-2, AZ-freeze-fix-fix):
-# the safety argument only holds for a ref this same hook already gated on a push to `origin`
-# -- a ref under any OTHER remote (a fork, a mirror, a one-off `git remote add` + `fetch`) was
-# never gated by this hook at all, so a look-alike commit object fetched from there must never
-# be allowed to skip the gate. A genuinely NEW commit is never an ancestor of any already-known
-# `origin` ref, so real work stays fail-closed: this only ever widens what is SKIPPED, never
-# what is required.
+# A push to `refs/heads/main` also needs a RECORDED `scripts/gate.sh --timing` lane PASS for
+# an ancestor of (or equal to) the exact pushed SHA -- `scripts/gate.sh --timing-check <sha>`
+# is the single source of truth for this (its own state file, its own ancestor/equal rule);
+# see timing_lane_pass_recorded() below. This check runs for every push to `main`, even one
+# `decide_skip()` would otherwise skip the `--full` gate for, because a verified
+# `secrag/gate-full` status only proves `--full`'s own inline timing steps ran at push time
+# (possibly under load), not that the dedicated, load-controlled lane is current. The `--full`
+# gate itself, when it does run for `main`, is always invoked with `--no-cache` explicitly, so
+# a push to `main` never relies on the heavy-step cache's off-by-default behaviour.
+#
+# 2026-12-10 incident: creating a new ref (branch/tag) that points at a commit ALREADY ON a
+# known remote-tracking ref -- e.g. freezing branch `azure` at an old `main` commit -- used to
+# re-run TODAY's gate against YESTERDAY's code, which can legitimately fail checks that old
+# commit was never written to satisfy (it blocked publishing the frozen ref).
+# `sha_known_on_remote()` below skips the gate (and the --k8s check) for exactly that case: a
+# commit that is itself, or is an ancestor of, some ref already under one of a fixed set of
+# TRUSTED `refs/remotes/origin/*` namespaces (known from the last fetch of OUR OWN trusted
+# push remote -- this hook never fetches): `main`, `next`, `azure`, `blk/*`, `train/*` --
+# every namespace this hook itself has ever gated a push to. A server-created ref this hook
+# never gated (`dependabot/*`, a GitHub-UI merge, a merge/rebase queue's
+# `gh-readonly-queue/*`) is deliberately EXCLUDED: a commit reachable only from one of those
+# must still run the gate on its first push to a trusted ref. A genuinely NEW commit is never
+# an ancestor of any already-known trusted ref, so real work stays fail-closed: this only ever
+# widens what is SKIPPED, never what is required.
+#
+# A push to `refs/heads/main` is never skipped by "already known on a remote ref" at all -- a
+# promotion is a fast-forward of `next`'s SHA to `main`, and that SHA is always already on
+# `origin/next`, so the skip above would otherwise make the `--full` gate never run on a
+# promotion. Instead, a push to `main` is skipped only when `scripts/cd/gate_status.sh verify
+# <sha>` (no `--wait`) confirms a `secrag/gate-full` success status already exists for that
+# EXACT SHA -- real evidence a `--full` PASS already ran on it. Anything else (no status, a
+# failed status, a missing `gh`, no network, the script itself missing) means "not verified":
+# the gate always runs, never skipped. See `decide_skip()` below.
 set -euo pipefail
 
 K8S_TOUCH_PATTERNS=(
@@ -115,21 +134,67 @@ k8s_pass_recorded() {
   grep -qx "sha=$sha" "$marker"
 }
 
+# timing_lane_pass_recorded <main_root> <sha>: 0 (true) when `scripts/gate.sh --timing-check
+# <sha>` confirms the dedicated, load-controlled `--timing` lane's last recorded result is
+# PASS and its sha is an ancestor of (or equal to) <sha> (docs/DEFINITION_OF_DONE.md
+# "Timing-lane PASS before a push to `main`"). Prints the helper's own stdout/stderr on `$out`
+# either way so the caller can show it. This reads one small state file
+# (`~/.cache/secrag/timing-lane.state` by default) with no stack and no gate lock, so it is
+# cheap to run for every push to `main`, independently of whatever `decide_skip()` below
+# decides about the `--full` gate itself: a verified `secrag/gate-full` status only proves
+# `--full`'s own inline timing steps ran (possibly under load at push time), not that the
+# dedicated low-load lane is current -- these are two separate promotion-evidence checks.
+timing_lane_pass_recorded() {
+  local root="$1" sha="$2"
+  bash "$root/scripts/gate.sh" --timing-check "$sha"
+}
+
 # sha_known_on_remote <main_root> <sha>: 0 (true) when <sha> is itself, or is an ancestor of,
-# some ref already under refs/remotes/origin/* in this clone (known from the last fetch of
-# `origin` -- never triggers one). Used to skip BOTH the --k8s requirement and the full gate
-# for a commit that was already pushed (and already gated) under a different ref ON ORIGIN --
-# see the 2026-12-10 incident note above (DEBT-079). Scoped to `origin` only
-# (DA-AZ-freeze-fix-2): any OTHER remote (a fork, a mirror, a one-off comparison clone) was
-# never gated by THIS hook, so a commit known only there must never skip the gate. Fails
-# closed (returns 1, "not known") on any git error, so a doubt always re-runs the gate.
+# some ref already under a TRUSTED `refs/remotes/origin/*` namespace in this clone (known from
+# the last fetch of `origin` -- never triggers one): `main`, `next`, `azure`, `blk/*`,
+# `train/*` -- the only namespaces this hook itself ever gates a push to. Used to skip BOTH
+# the --k8s requirement and the fast gate for a commit that was already pushed (and already
+# gated) under a different trusted ref ON ORIGIN -- see the 2026-12-10 incident note above. A
+# ref GitHub itself creates and this hook never gates (`dependabot/*`, a merge queue's
+# `gh-readonly-queue/*`, anything else) is excluded on purpose: a commit known only there must
+# never skip the gate. Fails closed (returns 1, "not known") on any git error, so a doubt
+# always re-runs the gate. Never used for `refs/heads/main` itself -- see the note above and
+# `decide_skip()`.
 sha_known_on_remote() {
   local root="$1" sha="$2" ref
   git -C "$root" cat-file -e "${sha}^{commit}" 2>/dev/null || return 1
   while IFS= read -r ref; do
-    [ -n "$ref" ] || continue
-    git -C "$root" merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
+    case "$ref" in
+      refs/remotes/origin/main | refs/remotes/origin/next | refs/remotes/origin/azure \
+        | refs/remotes/origin/blk/* | refs/remotes/origin/train/*)
+        git -C "$root" merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0 ;;
+    esac
   done < <(git -C "$root" for-each-ref --format='%(refname)' refs/remotes/origin 2>/dev/null)
+  return 1
+}
+
+# decide_skip <main_root> <sha> <remote_ref> [<prefix>]: 0 (skip) with an explanatory line
+# printed, 1 (run the gate) otherwise. For `refs/heads/main`: skip only when
+# `scripts/cd/gate_status.sh verify <sha>` (no --wait) confirms `secrag/gate-full` already
+# succeeded for this EXACT sha -- never "already known on a remote ref" (a promotion's sha is
+# always already on `origin/next`). For every other ref: the `sha_known_on_remote` check
+# above. <prefix> (default empty) is prepended to the printed line's sha so the dry-run plan
+# can say "plan: " without duplicating this logic.
+decide_skip() {
+  local root="$1" sha="$2" remote_ref="$3" prefix="${4:-}" out status_script
+  git -C "$root" cat-file -e "${sha}^{commit}" 2>/dev/null || return 1
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    status_script="$root/scripts/cd/gate_status.sh"
+    if [ -x "$status_script" ] && out="$("$status_script" verify "$sha" 2>&1)"; then
+      echo "[pre-push] ${prefix}${sha:0:12}: verified — $out"
+      return 0
+    fi
+    return 1
+  fi
+  if sha_known_on_remote "$root" "$sha"; then
+    echo "[pre-push] ${prefix}${sha:0:12}: already present on a known remote ref — gate not re-run"
+    return 0
+  fi
   return 1
 }
 
@@ -172,8 +237,14 @@ fi
 if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
   echo "[pre-push] plan: gate $mode on ${shas[*]}"
   for sha in "${shas[@]}"; do
-    if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
-      echo "[pre-push] plan: ${sha:0:12} already on a known remote ref — gate not re-run"
+    if [ "${remote_ref_of[$sha]:-}" = "refs/heads/main" ]; then
+      if out="$(timing_lane_pass_recorded "$MAIN_ROOT" "$sha" 2>&1)"; then
+        echo "[pre-push] plan: ${sha:0:12}: timing lane PASS — $out"
+      else
+        echo "[pre-push] plan: ${sha:0:12}: timing lane check would refuse this push — $out"
+      fi
+    fi
+    if decide_skip "$MAIN_ROOT" "$sha" "${remote_ref_of[$sha]:-}" "plan: "; then
       continue
     fi
     if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
@@ -184,8 +255,22 @@ if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
   exit 10
 fi
 
+# Timing-lane check: independent of decide_skip() -- applies to every push to `main`, even one
+# `decide_skip()` would otherwise skip the `--full` gate for (see timing_lane_pass_recorded()).
 for sha in "${shas[@]}"; do
-  if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
+  [ "${remote_ref_of[$sha]:-}" = "refs/heads/main" ] || continue
+  if ! out="$(timing_lane_pass_recorded "$MAIN_ROOT" "$sha" 2>&1)"; then
+    echo "[pre-push] ${sha:0:12}: timing lane check refused the push" >&2
+    echo "[pre-push] $out" >&2
+    echo "[pre-push] a push to refs/heads/main needs a recorded 'scripts/gate.sh --timing' PASS for an ancestor of (or equal to) this commit." >&2
+    echo "[pre-push] Run: scripts/gate.sh --timing   then push again." >&2
+    exit 1
+  fi
+  echo "[pre-push] ${sha:0:12}: timing lane PASS — $out"
+done
+
+for sha in "${shas[@]}"; do
+  if decide_skip "$MAIN_ROOT" "$sha" "${remote_ref_of[$sha]:-}" >/dev/null; then
     continue
   fi
   if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
@@ -210,8 +295,7 @@ cleanup() {
 trap cleanup EXIT
 
 for sha in "${shas[@]}"; do
-  if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
-    echo "[pre-push] ${sha:0:12}: already present on a known remote ref — gate not re-run"
+  if decide_skip "$MAIN_ROOT" "$sha" "${remote_ref_of[$sha]:-}"; then
     continue
   fi
   WT="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-wt.XXXXXX")"
@@ -227,7 +311,12 @@ for sha in "${shas[@]}"; do
     (cd "$WT/frontend" && PATH="$HOME/.local/bin:$PATH" \
       NODE_OPTIONS=--dns-result-order=ipv4first npm ci --no-audit --no-fund --loglevel=error)
   fi
-  GATE_MAIN_ROOT="$MAIN_ROOT" bash "$WT/scripts/gate.sh" "$mode"
+  # --no-cache explicit: the heavy-step cache is OFF by default already (plain --full never
+  # looks at it), but a push to `main` must never reuse a cached heavy-step result even if a
+  # future default or environment ever changed that (docs/DEFINITION_OF_DONE.md "Heavy-step
+  # cache never reused before a push to `main`"); harmless on `--fast` (no cache-eligible
+  # steps run there).
+  GATE_MAIN_ROOT="$MAIN_ROOT" bash "$WT/scripts/gate.sh" "$mode" --no-cache
   cleanup
   WT=""
 done

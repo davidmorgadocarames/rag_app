@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from rag_app.db.models import User
 from rag_app.features import REGISTRY
 from rag_app.rollout import (
+    RolloutNotSwitchableError,
     RolloutValidationError,
     get_rollout,
     set_rollout,
@@ -28,10 +29,20 @@ from rag_app.rollout import (
 pytestmark = pytest.mark.db
 
 
-def test_validate_rollout_target_accepts_a_launched_id() -> None:
-    launched = replace(REGISTRY[0], id="__test_rollout_launched__", stage="launched")
+def test_validate_rollout_target_accepts_a_launched_switchable_id() -> None:
+    launched = replace(
+        REGISTRY[0], id="__test_rollout_launched__", stage="launched", switchable=True
+    )
     entry = validate_rollout_target(launched.id, entries=(launched,))
     assert entry.id == launched.id
+
+
+def test_validate_rollout_target_rejects_a_launched_non_switchable_id() -> None:
+    """A launched, non-dev_only id still never accepts a rollout write unless it has
+    explicitly opted in -- `switchable` defaults `False`."""
+    launched = replace(REGISTRY[0], id="__test_rollout_not_switchable__", stage="launched")
+    with pytest.raises(RolloutNotSwitchableError, match="not switchable"):
+        validate_rollout_target(launched.id, entries=(launched,))
 
 
 def test_validate_rollout_target_rejects_a_dormant_id() -> None:
@@ -47,7 +58,13 @@ def test_validate_rollout_target_rejects_a_retired_id() -> None:
 
 
 def test_validate_rollout_target_rejects_a_dev_only_id() -> None:
-    dev_only = replace(REGISTRY[0], id="__test_rollout_dev_only__", stage="launched", dev_only=True)
+    dev_only = replace(
+        REGISTRY[0],
+        id="__test_rollout_dev_only__",
+        stage="launched",
+        dev_only=True,
+        switchable=True,
+    )
     with pytest.raises(RolloutValidationError, match="dev_only"):
         validate_rollout_target(dev_only.id, entries=(dev_only,))
 
@@ -88,9 +105,20 @@ def test_set_rollout_rejects_a_dormant_feature_the_real_dormant_cache_feature(
 
 
 def test_set_rollout_then_get_rollout_round_trips_for_a_launched_feature(
-    db_session: Session, admin_id: uuid.UUID
+    db_session: Session, admin_id: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """No real launched feature is switchable today (see
+    `test_rollout_never_switchable.py`) -- the real round trip is proven against a
+    switchable COPY of one real entry (patched into `rag_app.rollout`'s own `REGISTRY`
+    binding, which `validate_rollout_target`'s lazy lookup reads at call time)."""
+    import rag_app.rollout as rollout_module
+
     launched_id = next(e.id for e in REGISTRY if e.stage == "launched" and not e.dev_only)
+    patched_registry = tuple(
+        replace(entry, switchable=True) if entry.id == launched_id else entry for entry in REGISTRY
+    )
+    monkeypatch.setattr(rollout_module, "REGISTRY", patched_registry)
+
     set_rollout(db_session, launched_id, "percentage", admin_user_id=admin_id, percentage=25)
     db_session.commit()
     assert get_rollout(db_session, launched_id) == "percentage"

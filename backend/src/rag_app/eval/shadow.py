@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
+from rag_app.config import get_settings
 from rag_app.eval.dataset import (
     DEFAULT_GOLDEN_SET,
     DEFAULT_GOLDEN_SET_V2,
@@ -103,34 +104,69 @@ def _classify(active: bool, candidate: bool, active_r: Any, candidate_r: Any) ->
     return "unchanged"
 
 
+def _active_model_identity() -> str:
+    """The model currently configured to answer production traffic (``Settings.llm_model`` /
+    the ``LLM_MODEL`` env var), read fresh on every call (``get_settings()`` is uncached) so
+    a config change takes effect with no process restart -- same freshness discipline as the
+    corpus-version/golden-set checks this is paired with. A cached run's own
+    ``active_model`` provenance field (``gate._write_results_provenance``) must match THIS
+    value before the cache is trusted; a candidate exam
+    (``rag_app.models_catalog.exam_gate.run_model_exam``) overrides ``LLM_MODEL`` for its own
+    duration, so a PASS it wrote (even if somehow found at this path instead of its own
+    isolated one) can never be mistaken for the active model's own run."""
+    return get_settings().llm_model
+
+
 def _cache_is_fresh(
-    raw: dict[str, Any], *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+    raw: dict[str, Any],
+    *,
+    active_version: int,
+    golden_sha256: str,
+    golden_v2_sha256: str,
+    active_model: str,
 ) -> bool:
     """A cached run is trusted only if it was measured against the SAME active
-    corpus version and the SAME golden-set content (both v1 and v2 -- one gate run produces
-    both files together) and actually PASSED -- never a FAIL or an ``--update-baseline`` run
-    that skipped the real checks (see ``gate._write_results_provenance``'s own docstring).
-    Missing fields (a cache written before this check existed) fail closed, same as a
-    mismatch."""
+    corpus version, the SAME golden-set content (both v1 and v2 -- one gate run produces
+    both files together), the SAME active model and actually PASSED -- never a FAIL or an
+    ``--update-baseline`` run that skipped the real checks (see
+    ``gate._write_results_provenance``'s own docstring). Missing fields (a cache written
+    before this check existed, or before the ``active_model`` field existed) fail closed,
+    same as a mismatch -- a cache with no model identity is exactly as untrustworthy as one
+    with the wrong model identity."""
     return (
         raw.get("corpus_version") == active_version
         and raw.get("golden_set_sha256") == golden_sha256
         and raw.get("golden_set_v2_sha256") == golden_v2_sha256
         and raw.get("verdict") == "PASS"
+        and raw.get("active_model") == active_model
     )
 
 
 def _load_cached_v1(
-    path: Path, *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+    path: Path,
+    *,
+    active_version: int,
+    golden_sha256: str,
+    golden_v2_sha256: str,
+    active_model: str,
 ) -> dict[str, ItemResult] | None:
     if not path.exists():
         return None
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # A corrupted/truncated cache file is exactly as untrustworthy as a missing one --
+        # never crash the shadow exam over ancillary cache bookkeeping; re-run the active
+        # side instead (the safe direction, same as every other freshness-check failure here).
+        return None
+    if not isinstance(raw, dict):
+        return None
     if not _cache_is_fresh(
         raw,
         active_version=active_version,
         golden_sha256=golden_sha256,
         golden_v2_sha256=golden_v2_sha256,
+        active_model=active_model,
     ):
         return None
     results = {}
@@ -154,16 +190,27 @@ def _load_cached_v1(
 
 
 def _load_cached_v2(
-    path: Path, *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+    path: Path,
+    *,
+    active_version: int,
+    golden_sha256: str,
+    golden_v2_sha256: str,
+    active_model: str,
 ) -> dict[str, DialogueTurnResult] | None:
     if not path.exists():
         return None
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
     if not _cache_is_fresh(
         raw,
         active_version=active_version,
         golden_sha256=golden_sha256,
         golden_v2_sha256=golden_v2_sha256,
+        active_model=active_model,
     ):
         return None
     results = {}
@@ -243,10 +290,12 @@ def run_shadow_exam(
     resolved_active = (
         active_version if active_version is not None else get_active_corpus_version(session)
     )
-    # The cache is trusted only if it was produced for THIS active version and THIS
-    # golden-set content and actually PASSED -- see `_cache_is_fresh`'s own docstring.
+    # The cache is trusted only if it was produced for THIS active version, THIS
+    # golden-set content and THIS active model and actually PASSED -- see
+    # `_cache_is_fresh`'s own docstring.
     golden_sha256 = golden_set_sha256(golden_path)
     golden_v2_sha256 = golden_set_sha256(v2_path)
+    active_model = _active_model_identity()
 
     cached_v1 = (
         None
@@ -256,6 +305,7 @@ def run_shadow_exam(
             active_version=resolved_active,
             golden_sha256=golden_sha256,
             golden_v2_sha256=golden_v2_sha256,
+            active_model=active_model,
         )
     )
     if cached_v1 is not None:
@@ -271,6 +321,7 @@ def run_shadow_exam(
             active_version=resolved_active,
             golden_sha256=golden_sha256,
             golden_v2_sha256=golden_v2_sha256,
+            active_model=active_model,
         )
     )
     if cached_v2 is not None:
