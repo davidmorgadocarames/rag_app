@@ -878,16 +878,21 @@ def _sealed_secrets_line_shape_regex() -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def test_sealed_secrets_allowlist_is_scoped_to_the_real_manifest_path() -> None:
-    """The SealedSecret ciphertext allow-list is scoped by BOTH path (the one real manifest,
-    never any other file) AND line shape (an `Ag`-prefixed 300+ char base64 run) -- a long
-    base64 run anywhere else in the repo, or a non-`Ag`-prefixed value in this same file,
-    is never exempted. Fails on a config that allow-lists the shape at any path (the
-    previous design here) or the whole file regardless of content."""
+def test_sealed_secrets_allowlist_is_scoped_to_the_real_manifest_paths() -> None:
+    """The SealedSecret ciphertext allow-list is scoped by BOTH path (only the two real
+    manifests -- `local` and `local-live`, never any other file) AND line shape (an
+    `Ag`-prefixed 300+ char base64 run) -- a long base64 run anywhere else in the repo, or a
+    non-`Ag`-prefixed value in either of these two files, is never exempted. Fails on a config
+    that allow-lists the shape at any path (the previous design here), the whole file
+    regardless of content, or a wildcard that would broaden the scope beyond these two exact
+    manifests."""
     entry = _find_allowlist_entry("{300,}")
     assert entry.get("condition") == "and", entry
     assert entry.get("paths"), entry
     assert all("sealed-secret" in p for p in entry["paths"])
+    assert any("local-live" in p for p in entry["paths"]), entry
+    assert any("local-live" not in p and "local" in p for p in entry["paths"]), entry
+    assert len(entry["paths"]) == 2, entry
     rule = _sealed_secrets_line_shape_regex()
     assert not rule.search("not_a_key: " + "A" * 400)  # no Ag prefix -> never allowed
     assert rule.search("some_key: Ag" + "A" * 400)
@@ -1054,6 +1059,68 @@ def test_gitleaks_catches_a_base64_blob_without_the_ag_prefix_inside_sealed_secr
     findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
     secrets_found = [f["Secret"] for f in findings]
     assert any(blob in s for s in secrets_found), secrets_found
+
+
+@needs_gitleaks_binary
+def test_gitleaks_allows_an_ag_prefixed_ciphertext_line_inside_local_live_sealed_secrets_yaml(
+    tmp_path: Path,
+) -> None:
+    """The `local-live` overlay's own sealed-secrets manifest (a second, non-ephemeral
+    deployment target, sealed for the `secrag-live` namespace) gets the SAME allow-list
+    treatment as the `local` overlay's: an `Ag`-prefixed 300+ char base64 line is suppressed.
+    Fails on a config that only widens the path with a wildcard or still names `local`
+    alone -- this writes the fixture at the real `local-live` path, never `local`."""
+    raw = _deterministic_high_entropy_blob("secrag-local-live-ag-fixture-v1", 240)
+    blob = "Ag" + raw[2:]  # force the real SealedSecret v2 ciphertext prefix
+    assert blob.startswith("Ag")
+    repo_dir = tmp_path / "repo"
+    manifest_path = repo_dir / "deploy" / "k8s" / "overlays" / "local-live" / "sealed-secrets.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(f"spec:\n  encryptedData:\n    FAKE_KEY: {blob}\n", encoding="utf-8")
+    findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
+    secrets_found = [f["Secret"] for f in findings]
+    assert not any(blob in s for s in secrets_found), secrets_found
+
+
+@needs_gitleaks_binary
+def test_gitleaks_catches_a_base64_blob_without_the_ag_prefix_inside_local_live_sealed_secrets_yaml(
+    tmp_path: Path,
+) -> None:
+    """The SAME 300+ char base64 shape, at the `local-live` overlay's sealed-secrets path, is
+    still detected when it does NOT start with the SealedSecret v2 ciphertext prefix `Ag` --
+    proving the widened allow-list still checks the value shape there too, not just the path."""
+    raw = _deterministic_high_entropy_blob("secrag-local-live-non-ag-fixture-v1", 240)
+    blob = "Zz" + raw[2:]  # force a non-"Ag" prefix, same length/shape otherwise
+    assert not blob.startswith("Ag")
+    repo_dir = tmp_path / "repo"
+    manifest_path = repo_dir / "deploy" / "k8s" / "overlays" / "local-live" / "sealed-secrets.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(f"spec:\n  encryptedData:\n    FAKE_KEY: {blob}\n", encoding="utf-8")
+    findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
+    secrets_found = [f["Secret"] for f in findings]
+    assert any(blob in s for s in secrets_found), secrets_found
+
+
+@needs_gitleaks_binary
+def test_gitleaks_catches_a_plain_secret_shape_inside_local_live_sealed_secrets_yaml(
+    tmp_path: Path,
+) -> None:
+    """A plain `kind: Secret` value (never `Ag`-prefixed ciphertext) placed at the `local-live`
+    overlay's own allow-listed path is still reported -- the widened path scope never exempts a
+    real secret shape just because it landed in one of the two allow-listed manifests."""
+    fresh_key = _deterministic_fernet_key("secrag-local-live-plain-secret-fixture-v1")
+    repo_dir = tmp_path / "repo"
+    manifest_path = repo_dir / "deploy" / "k8s" / "overlays" / "local-live" / "sealed-secrets.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        "kind: Secret\n"
+        "metadata:\n  name: fixture\n"
+        f"stringData:\n  DATA_MASTER_KEY: {fresh_key}\n",
+        encoding="utf-8",
+    )
+    findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
+    secrets_found = [f["Secret"] for f in findings]
+    assert any(fresh_key in s for s in secrets_found), secrets_found
 
 
 @needs_gitleaks_binary

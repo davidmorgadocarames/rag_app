@@ -31,6 +31,7 @@ import pytest
 from sqlalchemy import Engine
 
 from rag_app import backup_blob, tombstones
+from rag_app.purger import _write_purge_metric
 from rag_app.retention import BACKUP_RETENTION_DAYS
 
 REPO = Path(__file__).resolve().parents[2]
@@ -988,12 +989,16 @@ LOCAL_SCRIPTS = REPO / "scripts" / "backup" / "local"
 
 
 def _metric_values(prom_file: Path, job: str) -> tuple[str, str]:
+    # The label is `backup_job`, never the reserved `job`/`instance`
+    # target labels -- see metrics.sh's own header for why (Prometheus renames a scraped
+    # `job` to `exported_job`, so a rule selecting `{job="push"}` never matched).
     text = prom_file.read_text(encoding="utf-8")
+    assert "{job=" not in text, "metrics.sh must never write the reserved job label"
     (success,) = re.findall(
-        rf'secrag_backup_last_success_timestamp_seconds\{{job="{job}"\}} (\S+)', text
+        rf'secrag_backup_last_success_timestamp_seconds\{{backup_job="{job}"\}} (\S+)', text
     )
     (failure,) = re.findall(
-        rf'secrag_backup_last_failure_timestamp_seconds\{{job="{job}"\}} (\S+)', text
+        rf'secrag_backup_last_failure_timestamp_seconds\{{backup_job="{job}"\}} (\S+)', text
     )
     return success, failure
 
@@ -1055,6 +1060,64 @@ def test_metrics_sh_write_is_atomic_no_stray_temp_files(tmp_path: Path) -> None:
         timeout=15,
     )
     assert [p.name for p in metrics_dir.iterdir()] == ["secrag_backup_push.prom"]
+
+
+@needs_bash
+def test_metrics_sh_warns_loudly_when_the_metrics_dir_cannot_be_created(tmp_path: Path) -> None:
+    """Fix round: a non-writable/non-creatable textfile-collector directory (e.g. created
+    root-owned by the Docker daemon on a first `docker compose up`) must never fail
+    silently -- push.sh/drill.sh source this file, so a loud stderr WARNING here is what makes
+    the misconfiguration visible in their own log output. Fails on the pre-fix script, which
+    only ever did `mkdir -p "$dir" 2>/dev/null || return 0` with no message at all."""
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("this is a file, not a directory", encoding="utf-8")
+    metrics_dir = blocker / "textfile-collector"  # mkdir -p under a FILE always fails
+    script = (
+        f'set -euo pipefail\nrepo_root="{tmp_path}"\n'
+        f'source "{LOCAL_SCRIPTS / "metrics.sh"}"\n'
+        f'secrag_backup_write_metric push success\n'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "BACKUP_METRICS_DIR": str(metrics_dir)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0  # best-effort: never fails the caller
+    assert "WARNING" in proc.stderr
+    assert str(metrics_dir) in proc.stderr
+    assert not metrics_dir.exists()
+
+
+@needs_bash
+def test_metrics_sh_warns_loudly_when_the_metrics_dir_is_not_writable(tmp_path: Path) -> None:
+    """Same contract, the other real-world cause: the directory EXISTS (so `mkdir -p`
+    succeeds, it is idempotent) but is not writable by the user running push.sh/drill.sh --
+    exactly what a root-owned, auto-created textfile-collector directory looks like to a
+    non-root purger/push.sh process."""
+    metrics_dir = tmp_path / "textfile-collector"
+    metrics_dir.mkdir()
+    metrics_dir.chmod(0o555)  # read + execute, no write -- mktemp inside it must fail
+    try:
+        script = (
+            f'set -euo pipefail\nrepo_root="{tmp_path}"\n'
+            f'source "{LOCAL_SCRIPTS / "metrics.sh"}"\n'
+            f'secrag_backup_write_metric drill failure\n'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            env={**os.environ, "BACKUP_METRICS_DIR": str(metrics_dir)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0
+        assert "WARNING" in proc.stderr
+        assert str(metrics_dir) in proc.stderr
+        assert list(metrics_dir.iterdir()) == []  # nothing written, nothing left behind
+    finally:
+        metrics_dir.chmod(0o755)  # tmp_path cleanup needs write back
 
 
 # DEC-150 (backup-jobs-in-net): push.sh/drill.sh/init_bucket.sh now reach s3_objlock.py
@@ -1239,3 +1302,147 @@ def test_drill_sh_writes_a_failure_metric_when_the_restore_drill_fails(tmp_path:
     assert prom.is_file()
     success, failure = _metric_values(prom, "drill")
     assert success == "0" and failure != "0"
+
+
+@needs_bash
+def test_drill_sh_also_runs_the_real_backup_check(tmp_path: Path) -> None:
+    """drill.sh must run a THIRD step (check-latest-backup) besides
+    the DB drill and the disposable Object Lock proof -- fails on the pre-fix script, which
+    only ever ran two objlock-job steps."""
+    root = _make_backup_tree(tmp_path, backup_rc=0, objlock_rc=0)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "drill.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "3/3 real backup check" in proc.stdout
+    assert "check-latest-backup" in proc.stdout or "check-latest-backup" in proc.stderr
+
+
+@needs_bash
+def test_push_sh_dies_when_objlock_job_prints_no_version_id(tmp_path: Path) -> None:
+    """`docker compose run` can exit 0 with empty stdout -- the
+    pre-fix script logged "uploaded as version " and treated it as a success."""
+    root = _make_backup_tree(tmp_path, backup_rc=0, objlock_rc=0)
+    # Override the generic objlock-job stub (which always prints 'fake-version-id') with one
+    # that exits 0 but prints nothing -- exactly the scenario this row guards against.
+    objlock_py = root / "scripts" / "backup" / "local" / "s3_objlock.py"
+    objlock_py.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    objlock_py.chmod(0o755)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "push.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    assert "no version id" in proc.stderr
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_push.prom"
+    assert prom.is_file()
+    _success, failure = _metric_values(prom, "push")
+    assert failure != "0"
+
+
+# --- The Docker-mode purge-loop textfile metric -----------------------------------------
+# ``rag_app.purger._write_purge_metric`` is a pure file-writer, same shape as metrics.sh's
+# ``secrag_backup_write_metric`` above, labelled ``backup_job="purge"`` (never the reserved
+# ``job``). Fails on pre-fix code (the function and the BACKUP_METRICS_DIR wiring did not
+# exist, so the Docker purger loop had no alertable signal at all, only log lines).
+
+
+def test_write_purge_metric_is_a_noop_without_backup_metrics_dir(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("BACKUP_METRICS_DIR", raising=False)
+    _write_purge_metric("success")  # must not raise, must not create anything
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_purge_metric_writes_backup_job_purge_and_preserves_the_other_field(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("BACKUP_METRICS_DIR", str(tmp_path))
+    _write_purge_metric("success")
+    prom = tmp_path / "secrag_backup_purge.prom"
+    assert prom.is_file()
+    text_1 = prom.read_text(encoding="utf-8")
+    assert '{job="' not in text_1  # never the reserved label (H1)
+    assert 'secrag_backup_last_success_timestamp_seconds{backup_job="purge"}' in text_1
+    success_1 = next(
+        line for line in text_1.splitlines() if line.startswith("secrag_backup_last_success")
+    ).rsplit(" ", 1)[1]
+    assert success_1 != "0" and int(success_1) > 0
+
+    _write_purge_metric("failure")
+    text_2 = prom.read_text(encoding="utf-8")
+    success_2 = next(
+        line for line in text_2.splitlines() if line.startswith("secrag_backup_last_success")
+    ).rsplit(" ", 1)[1]
+    failure_2 = next(
+        line for line in text_2.splitlines() if line.startswith("secrag_backup_last_failure")
+    ).rsplit(" ", 1)[1]
+    assert success_2 == success_1  # a failure write never erases the prior success
+    assert failure_2 != "0"
+
+    # Atomic: no stray temp file left behind.
+    assert [p.name for p in tmp_path.iterdir()] == ["secrag_backup_purge.prom"]
+
+
+def test_write_purge_metric_survives_a_malformed_existing_file(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Fix round: a line that starts with the expected metric name but has no trailing
+    " <value>" (e.g. truncated by a crash mid-write on the pre-atomic version of this
+    function, or hand-edited) used to raise IndexError from ``.rsplit(" ", 1)[1]``, escaping
+    the one ``except SQLAlchemyError`` in the purger's own run loop and crashing the whole
+    process (`restart: unless-stopped` -> crash loop). It must instead be treated as "no prior
+    value" and the write must still succeed."""
+    monkeypatch.setenv("BACKUP_METRICS_DIR", str(tmp_path))
+    prom = tmp_path / "secrag_backup_purge.prom"
+    prom.write_text(
+        'secrag_backup_last_success_timestamp_seconds{backup_job="purge"}\n'
+        'secrag_backup_last_failure_timestamp_seconds{backup_job="purge"} 123\n',
+        encoding="utf-8",
+    )
+    _write_purge_metric("success")  # must not raise
+    text = prom.read_text(encoding="utf-8")
+    success = next(
+        line for line in text.splitlines() if line.startswith("secrag_backup_last_success")
+    ).rsplit(" ", 1)[1]
+    assert success != "0" and int(success) > 0
+    assert "could not parse" in capsys.readouterr().err
+
+
+def test_write_purge_metric_survives_invalid_utf8_in_existing_file(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Same contract, the other real-world corruption: the existing file is not even valid
+    UTF-8 (e.g. a half-written disk-full byte sequence) -- ``UnicodeDecodeError`` must be
+    caught too, not just ``IndexError``."""
+    monkeypatch.setenv("BACKUP_METRICS_DIR", str(tmp_path))
+    prom = tmp_path / "secrag_backup_purge.prom"
+    prom.write_bytes(b"secrag_backup_last_success_timestamp_seconds\xff\xfe garbage\n")
+    _write_purge_metric("failure")  # must not raise
+    text = prom.read_text(encoding="utf-8")
+    failure = next(
+        line for line in text.splitlines() if line.startswith("secrag_backup_last_failure")
+    ).rsplit(" ", 1)[1]
+    assert failure != "0" and int(failure) > 0
+    assert "could not parse" in capsys.readouterr().err
+
+
+def test_write_purge_metric_warns_loudly_when_the_directory_is_not_writable(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Fix round: the OSError the final `except` already catches used to be swallowed with a
+    bare ``return`` -- the purge metric would then silently never appear, with no signal in the
+    logs at all that the write had failed."""
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("this is a file, not a directory", encoding="utf-8")
+    monkeypatch.setenv("BACKUP_METRICS_DIR", str(blocker / "metrics"))
+    _write_purge_metric("success")  # must not raise
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert str(blocker / "metrics") in err

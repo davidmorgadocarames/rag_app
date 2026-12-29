@@ -16,8 +16,14 @@
 //
 // Same bubble/button Tailwind classes as `app/chat/page.tsx` ("existing chat look", no new
 // mockup -- monospace kept, it is a global font, see app/globals.css).
+//
+// Wrapped in `FeatureGate` under the backend's own
+// `streaming-v2` registry id (`rag_app.api.features.stream_v2.FEATURE_ID`) -- dormant today
+// (no `/me/features` row at all), so this renders the same not-found content as a real 404
+// in the prod shape too, on top of the pre-existing "network calls 404" guarantee above.
 import { useRef, useState } from "react";
 
+import FeatureGate from "@/components/FeatureGate";
 import { startStreamChat, stopStreamTask, runStreamV2 } from "@/lib/api/stream";
 import { STOPPED_BY_USER, type StreamV2Done } from "@/lib/chatStream";
 
@@ -25,7 +31,17 @@ type RunState = "idle" | "streaming" | "reconnecting" | "stopping" | "stopped" |
 
 const BUSY_STATES: ReadonlySet<RunState> = new Set(["streaming", "reconnecting", "stopping"]);
 
+const STREAMING_V2_FEATURE_ID = "streaming-v2";
+
 export default function StreamV2PreviewPage() {
+  return (
+    <FeatureGate featureId={STREAMING_V2_FEATURE_ID}>
+      <StreamV2PreviewContent />
+    </FeatureGate>
+  );
+}
+
+function StreamV2PreviewContent() {
   const [input, setInput] = useState("");
   const [content, setContent] = useState("");
   const [stage, setStage] = useState<string | null>(null);

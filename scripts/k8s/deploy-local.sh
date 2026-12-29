@@ -348,7 +348,23 @@ stage_roles_job() {
   do_check ROLES_JOB_COMPLETE "$EXIT_ROLES_JOB_FAILED" wait -n "$NS" --for=condition=Complete job/roles --timeout="$ROLES_TIMEOUT"
 }
 
+# Deletes a leftover `migrate` Job first, same pattern and same reason as stage_roles_job()'s
+# STALE_ROLES_JOB delete just above: Job specs are immutable, so `kubectl apply` rejects a
+# re-apply the moment a Job object is already there with a different spec. Unlike `roles`
+# (whose pod normally finishes in seconds), a `migrate` Job whose pod can never start (e.g. the
+# X1 placeholder image on a local cluster, ImagePullBackOff) never reaches a terminal
+# Complete/Failed condition, so `ttlSecondsAfterFinished` never fires and nothing else ever
+# removes it -- every later deploy-local.sh run against the shared k3d cluster then just waits
+# out MIGRATE_TIMEOUT against the SAME stuck object instead of applying its own. Confirmed
+# live: a stale `migrate` Job sat ImagePullBackOff for 95 minutes and fail-closed two unrelated
+# runs before a human deleted it by hand.
 stage_migrate_job() {
+  log "delete: STALE_MIGRATE_JOB"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    kubectl -n "$NS" delete job migrate --ignore-not-found --wait=true >/dev/null \
+      || fail_closed "$EXIT_MIGRATE_JOB_FAILED" "could not delete the stale migrate Job (see kubectl output above)"
+  fi
+
   local files=()
   if [ "$DRY_RUN" -eq 0 ]; then
     mapfile -t files < <(awk -F: '$2 == "Job" && $3 == "migrate" {print $1}' "$render_dir/index.txt")
