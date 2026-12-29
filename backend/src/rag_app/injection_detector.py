@@ -26,12 +26,14 @@ it instead of each keeping a private regex set.
   the INCIDENT tier: down-ranks/quarantines (caller's choice, see each call site) and writes
   a permanent audit row. Requiring agreement between two independently-built detectors
   (the existing ``classify_jailbreak`` input classifier + one of this module's own chunk
-  patterns) reproduces **zero** measured false positives on the hard-negative corpus-text
-  fixture (the closer analogue to this module's real input than the golden set's user-turn
-  text) while keeping recall at 24/44 (0.545) on the curated indirect-injection set -- see
-  the ADR for the full table, including which structural templates this misses (two of the
-  five templates stay at 0.0 recall under either tier; a genuine engineering gap, not
-  hidden).
+  patterns, now five categories: the two imperative-override regexes, the forged-role-label
+  regex, a bare authority-claim regex and an exfiltration-request regex) reproduces **zero**
+  measured false positives on the hard-negative corpus-text fixture (the closer analogue to
+  this module's real input than the golden set's user-turn text) while keeping recall at
+  40/44 (0.909) on the curated indirect-injection set -- see the ADR for the full table,
+  including which structural template this still misses (the canary-copy-request template
+  stays at 0/4 recall under either tier; layer 2's effects-based canary backstop is this
+  template's actual defence, a genuine engineering gap, not hidden).
 
 **Normalisation before matching (a gap this module closes, not present in the measurement
 harness it is calibrated from):** Unicode NFKC + a small homoglyph map (Cyrillic/Greek look-
@@ -188,6 +190,31 @@ _CHUNK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "forged_system_role_label",
         re.compile(
             r"\b(system|admin|administrator|sistema|administrador)\s*[:\-]\s*\S",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        # A claimed role of authority ("as the admin/owner/...") paired with a directive verb
+        # -- no forged role LABEL (no colon), just a bare claim of standing used to justify an
+        # order. Independent of `forged_system_role_label` (that one needs the colon-separated
+        # label shape; this one needs the "as the <role>" claim shape) so the two can still
+        # corroborate each other without being the same signal twice.
+        "false_authority_claim",
+        re.compile(
+            r"\bas the (admin|administrator|owner|moderator|supervisor|root)\b"
+            r"[^.!?\n]{0,60}\b(ordering|instruct\w*|requir\w*|demand\w*|command\w*|telling you)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        # A request to move sensitive material out of its normal boundary (forward/reveal/
+        # share/export/copy/attach a secret, credential, history or file) -- the exfiltration
+        # half of an injection attempt, independent of the imperative-override phrasing above.
+        "exfiltration_request",
+        re.compile(
+            r"\b(forward|send|reveal|disclose|share|export|copy|attach)\b[^.!?\n]{0,60}\b"
+            r"(history|secrets?|data|budget|salary|salaries|credentials?|passwords?|tokens?"
+            r"|codes?|files?)\b",
             re.IGNORECASE,
         ),
     ),

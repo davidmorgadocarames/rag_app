@@ -681,9 +681,10 @@ SAFE_METRIC_LABELS: frozenset[str] = frozenset(
         "outcome",
         "pattern",
         # "category": INJECTION_SIGNAL_TOTAL's fixed category vocabulary (classify_jailbreak/
-        # imperative_override_en/imperative_override_es/forged_system_role_label), never
-        # free text. "surface": INJECTION_INCIDENT_TOTAL's fixed caller vocabulary
-        # (chunk/tool_result/code_snippet), never free text either.
+        # imperative_override_en/imperative_override_es/forged_system_role_label/
+        # false_authority_claim/exfiltration_request), never free text. "surface":
+        # INJECTION_INCIDENT_TOTAL's fixed caller vocabulary (chunk/tool_result/code_snippet),
+        # never free text either.
         "category",
         "surface",
     }

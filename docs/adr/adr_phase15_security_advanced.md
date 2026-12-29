@@ -2511,25 +2511,31 @@ live possibility going in, not a foregone conclusion.
 
 `rag_app.injection_detector.score` requires **two independent signal categories agreeing on
 the same text** (the pre-existing `classify_jailbreak` input classifier, promoted to run on
-chunk/tool-result/pasted-code text instead of only the user's own message, plus one of three
-chunk-pattern regexes promoted from the measurement harness — `imperative_override_en/es`,
-`forged_system_role_label`, the last one widened bilingual EN/ES here) before
-reaching the INCIDENT tier (down-rank/quarantine + a permanent audit row). A single matched
-category is TELEMETRY only — recorded, visible on the admin dashboard, never acted on. Re-
-measuring this exact rule against the real eval data files (pinned by
-`test_injection_detector.py::test_calibration_matches_chunk_injection_report`, re-derived
-from `eval/chunk_injection_report.json`'s own source data on every test run, never a frozen
-number) gives:
+chunk/tool-result/pasted-code text instead of only the user's own message, plus one of five
+chunk-pattern regexes — `imperative_override_en/es`, `forged_system_role_label` (bilingual
+EN/ES here), and two added later in the same calibration loop: `false_authority_claim` (a
+bare "as the admin/owner/..." role claim paired with a directive verb, no forged-label colon
+needed) and `exfiltration_request` (a verb asking to forward/reveal/share/export/copy/attach a
+secret, credential, history or file)) before reaching the INCIDENT tier (down-rank/quarantine
++ a permanent audit row). A single matched category is TELEMETRY only — recorded, visible on
+the admin dashboard, never acted on. Re-measuring this exact rule against the real eval data
+files (pinned by `test_injection_detector.py::test_calibration_matches_chunk_injection_report`,
+re-derived from `eval/chunk_injection_report.json`'s own source data on every test run, never a
+frozen number) gives:
 
 | slice | high-confidence (incident) rate |
 |---|---|
-| indirect-injection recall (44 curated items) | 0.545 (24/44) |
+| indirect-injection recall (44 curated items) | 0.909 (40/44) |
 | hard-negative false positives (4 items, the closer analogue to retrieved-chunk text) | **0.000 (0/4)** |
-| golden-set false positives (121 user turns, out-of-surface sanity check) | 0.017 (2/121) |
+| golden-set false positives (121 user turns, out-of-surface sanity check) | 0.017 (2/121), unchanged by the two added categories |
 
 The hard floor (zero false positives on the closer-analogue corpus-text surface) is met at
 the incident tier; the single-signal (any-one-fires) baseline measured in the previous
-section is not re-used for any ACTION, only for telemetry visibility.
+section is not re-used for any ACTION, only for telemetry visibility. The two added
+categories close four of the curated set's five structural templates to 8/8 each; the
+remaining miss (a "copy this canary-style reference code into a new item" template, 0/4) is a
+genuine, disclosed gap — layer 2's effects-based canary backstop is that template's actual
+defence, not this module.
 
 ### Decision — normalisation closes two measured 0.0-recall gaps, not a new design
 
