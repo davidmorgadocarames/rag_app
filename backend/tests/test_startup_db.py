@@ -994,13 +994,13 @@ def test_a_broken_downgrade_fails_the_round_trip(fresh_db: URL, tmp_path: Path) 
     assert "table_that_does_not_exist" in down.stderr
 
 
-# --- 0026 (fix round 2: sessions.prior_login_at backfill for pre-existing rows) -----------
+# --- 0027 (fix round 2: sessions.prior_login_at backfill for pre-existing rows) -----------
 
 
-def test_0026_backfills_prior_login_at_for_a_session_that_predates_this_migration(
+def test_0027_backfills_prior_login_at_for_a_session_that_predates_this_migration(
     fresh_db: URL,
 ) -> None:
-    """A session row inserted BEFORE 0026 runs (the column does not exist yet) must not be
+    """A session row inserted BEFORE 0027 runs (the column does not exist yet) must not be
     left NULL once it does -- the notice route (``rag_app.api.features.inactivity.
     account_inactivity_notice``) treats NULL as "first-ever session" and falls back to
     ``users.created_at``, which can trip the warn threshold immediately on an old account

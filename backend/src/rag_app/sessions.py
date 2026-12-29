@@ -151,7 +151,7 @@ def create_session(
     read BEFORE it is overwritten below and copied onto the new session row's own
     ``prior_login_at`` -- otherwise a notice endpoint reading ``last_login_at`` after this
     call always sees "now" (the bug this fixes; see ``rag_app.sessions.prior_login_at``'s own
-    docstring and migration 0026).
+    docstring and migration 0027).
 
     ``rotate`` (the MFA step-up path) passes its OLD
     session's own ``prior_login_at`` through explicitly, the same way it already keeps
