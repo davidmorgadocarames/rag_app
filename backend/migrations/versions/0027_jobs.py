@@ -1,12 +1,13 @@
 """jobs: generic async job queue (T17.2.1, block 17-D1)
 
-Revision ID: 0026_jobs
-Revises: 0025_conversation_model
+Revision ID: 0027_jobs
+Revises: 0026_chunk_hidden_text
 Create Date: 2026-12-22
 
-Written against `next`'s head at the time this block started (0023_doc_token_buckets); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this block started (0023_doc_token_buckets);
+renumbered during later update-merge rounds as other blocks landed migrations first
+(most recently onto `0026_chunk_hidden_text`) -- the final merge into `next` may renumber
+it once more at that time.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
 previous image never reads or writes it.
@@ -73,8 +74,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0026_jobs"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0027_jobs"
+down_revision: str | None = "0026_chunk_hidden_text"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
