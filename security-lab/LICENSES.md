@@ -14,11 +14,11 @@ listed here, update this row and say why).
 | OWASP Juice Shop | MIT | Positive-control target only, never attacked for real findings (RoE §1) |
 | Promptfoo | MIT | |
 | Mailpit | MIT | Already used in `docker-compose.yml`/`compose.gate.yml` |
-| ffuf | MIT | Not yet wrapped (planned for a later piece of work) |
-| Nikto | GNU GPL v2 | Not yet wrapped |
-| Wapiti | GNU GPL v2 | Not yet wrapped |
-| Schemathesis | MIT | Not yet wrapped |
-| garak | Apache License 2.0 | Not yet wrapped |
+| ffuf | MIT | `scripts/attack/ffuf.sh` |
+| Nikto | GNU GPL v2 | `scripts/attack/nikto.sh` |
+| Wapiti | GNU GPL v2 | `scripts/attack/wapiti.sh` |
+| Schemathesis | MIT | `scripts/attack/schemathesis.sh` |
+| garak | Apache License 2.0 | `scripts/attack/garak.sh` — targets the lab's own Ollama container only |
 
 None of the licences above restrict this project's use (self-attack, no redistribution of the
 tool images, no modification shipped back) — the GPL-licensed tools (sqlmap, Nikto, Wapiti)

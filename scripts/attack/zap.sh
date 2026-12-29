@@ -26,7 +26,8 @@ mkdir -p "$out_dir"
 container_name="secrag-attack-zap-${RUN_ID:-$$}"
 
 attack_run_with_kill_watch "$run_dir" "$container_name" "zap-full-scan" \
-  docker run --rm --name "$container_name" -v "$out_dir:/zap/wrk/:rw" "$ZAP_IMAGE" \
+  docker run --rm --network "$ATTACK_NETWORK" --name "$container_name" \
+  -v "$out_dir:/zap/wrk/:rw" "$ZAP_IMAGE" \
   zap-full-scan.py -t "$target" -J report.json -I "$@"
 
 printf '%s\n' "$out_dir/report.json"

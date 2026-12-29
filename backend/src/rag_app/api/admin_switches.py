@@ -39,7 +39,16 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
   DA-15-switches-be-2-r1 once Chat/General were wired for real) so the caller is never told
   "done" for a switch with no real effect yet.
 - **Rollout** is fully wired (``rag_app.rollout``/``rag_app.switches.store``, used by
-  ``GET /me/features`` today).
+  ``GET /me/features`` today) -- and now ENFORCED too:
+  a switchable router 404s the caller when disabled (``rag_app.api.app``'s mount loop,
+  ``rag_app.rollout.require_rollout``), ``GET /me/features`` reports a per-caller
+  ``enabled_for_me``, and the assistant stops advertising a capability that is off. Only a
+  ``switchable`` registry entry can ever be a rollout target at all (every security/privacy/
+  stack/admin control is not, by construction) -- ``_is_enforced`` below reports ``True``
+  for a rollout row ONLY when its own feature id is switchable; a non-switchable id (a stale
+  row from before this block, or a direct DB edit) is reported ``enforced: false`` and
+  labelled "Ignored -- security control" in the panel (``frontend/lib/adminSwitches.ts``),
+  never "Enforced".
 """
 
 from __future__ import annotations
@@ -59,7 +68,7 @@ from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
 from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS, ERASURE_RETRYABLE_SQLSTATES
 from rag_app.features import REGISTRY
-from rag_app.rollout import RolloutValidationError
+from rag_app.rollout import RolloutNotSwitchableError, RolloutValidationError, refresh_rollout_cache
 from rag_app.switches import store
 from rag_app.switches.store import LastActiveAdminError, SwitchValidationError
 from rag_app.switches.tools import known_tool_ids
@@ -82,15 +91,31 @@ router = APIRouter()
 # switch via the same `set_switch`, but nothing in a request path checked it yet. DEBT-104
 # (block `block-ip-enforce`): now enforced for real (`rag_app.api.app`'s global middleware,
 # `rag_app.api.deps.request_ip_is_blocked`) -- removed from this tuple.
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:")
+#
+# `"models:"` was removed here (2026-12-24): `is_model_retired`
+# (`rag_app.switches.store`) is now read for real by the model catalogue -- it was never
+# true that this category had "no real target to gate yet" by the time this tuple still
+# listed it.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:",)
 
 # DEBT-104: the request-path enforcement middleware's cache (`rag_app.api.deps`) must learn
 # about a block_ip switch write immediately (`refresh_block_ip_cache`, called below) -- same
 # prefix the switch id itself is built from (`rag_app.switches.store.accounts_block_ip_id`).
 _ACCOUNTS_BLOCK_IP_PREFIX = "accounts:block_ip:"
 
+_ROLLOUT_PREFIX = "rollout:"
+
 
 def _is_enforced(switch_id: str) -> bool:
+    """A `rollout:` row is enforced ONLY when its own feature id is
+    ``switchable`` -- a non-switchable id (a stale row from before this block, or a direct
+    DB edit) is reported ``False`` here, never ``True``, exactly mirroring
+    ``rag_app.rollout.is_enabled_for``'s own "always on" rule for that case. Every other
+    category keeps the pre-existing prefix-based rule unchanged."""
+    if switch_id.startswith(_ROLLOUT_PREFIX):
+        feature_id = switch_id[len(_ROLLOUT_PREFIX) :]
+        entry = next((e for e in REGISTRY if e.id == feature_id), None)
+        return entry is not None and entry.switchable
     return not switch_id.startswith(NOT_YET_ENFORCED_PREFIXES)
 
 
@@ -170,8 +195,13 @@ def _out(record: store.SwitchRecord) -> SwitchOut:
 )
 def admin_switches_list(session: SessionDep) -> SwitchesListResponse:
     switches = [_out(record) for record in store.list_switches(session)]
+    # Only a `switchable` entry is ever offered as a rollout target -- every
+    # security/privacy/stack/admin control (switchable defaults False) never appears here,
+    # whatever `stage`/`dev_only` it has.
     rollout_eligible = sorted(
-        entry.id for entry in REGISTRY if entry.stage == "launched" and not entry.dev_only
+        entry.id
+        for entry in REGISTRY
+        if entry.stage == "launched" and not entry.dev_only and entry.switchable
     )
     return SwitchesListResponse(
         switches=switches,
@@ -221,6 +251,11 @@ def admin_switches_set(
     except LastActiveAdminError as exc:
         session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except RolloutNotSwitchableError as exc:
+        # A well-formed request, refused on policy grounds (a security/privacy/
+        # stack/admin control, or a feature that never opted in) -- 422, distinct from the
+        # 400 every other validation failure below still gets.
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except (SwitchValidationError, RolloutValidationError) as exc:
         session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -242,6 +277,9 @@ def admin_switches_set(
     if request.switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
         # DEBT-104: immediate effect -- reuses this SAME (already-committed) session.
         refresh_block_ip_cache(session)
+    if request.switch_id.startswith(_ROLLOUT_PREFIX):
+        # Same "refresh-on-write, same already-committed session" precedent as above.
+        refresh_rollout_cache(session, request.switch_id[len(_ROLLOUT_PREFIX) :])
     return SwitchActionResponse(detail="Switch set.", switch=_out(record))
 
 
@@ -275,6 +313,10 @@ def admin_switches_clear(
     if switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
         # DEBT-104: an admin unblocking an IP must take effect immediately too.
         refresh_block_ip_cache(session)
+    if switch_id.startswith(_ROLLOUT_PREFIX):
+        # Clearing a rollout row back to its implicit "on" default needs the same
+        # immediate-effect refresh as setting one.
+        refresh_rollout_cache(session, switch_id[len(_ROLLOUT_PREFIX) :])
     return ClearSwitchResponse(detail="Switch cleared.", switch_id=switch_id)
 
 

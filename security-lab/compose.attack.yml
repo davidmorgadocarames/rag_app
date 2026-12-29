@@ -64,6 +64,11 @@ services:
 
   backend:
     build: ../backend
+    # Explicit name (not the compose default `secrag-attack-backend-1`) so it matches
+    # `scripts/attack/lib/common.sh`'s `secrag-attack*` allow-list pattern exactly -- a tool
+    # container joined to `secrag_attack_net` (T22: network reach) resolves this name, never
+    # `localhost`/`host.docker.internal` (that would be the tool container itself).
+    container_name: secrag-attack-backend
     networks: [secrag_attack_net]
     ports:
       - "127.0.0.1:${ATTACK_BACKEND_PORT:-18000}:8000"
@@ -91,6 +96,7 @@ services:
 
   frontend:
     build: ../frontend
+    container_name: secrag-attack-frontend
     networks: [secrag_attack_net]
     ports:
       - "127.0.0.1:${ATTACK_FRONTEND_PORT:-13000}:3000"
@@ -99,3 +105,17 @@ services:
     depends_on:
       backend:
         condition: service_started
+
+  # T22 (garak isolation): a SECOND, dedicated Ollama -- never the native host Ollama the dev
+  # stack uses -- inside `secrag_attack_net` only (`internal: true`, kept; no port published,
+  # so it is unreachable from the host, only from another container on this network). The
+  # host model folder is mounted READ-ONLY (a scan can never write/pull a model) and only the
+  # `qwen` model is expected to be present there -- an operational constraint on what the
+  # mounted folder contains, not something this compose file can enforce at the file-system
+  # level. `garak.sh`'s REST generator is the only thing that ever talks to it.
+  ollama:
+    image: ${ATTACK_OLLAMA_IMAGE:-ollama/ollama:latest}
+    container_name: secrag-attack-ollama
+    networks: [secrag_attack_net]
+    volumes:
+      - ${ATTACK_OLLAMA_MODELS_DIR:-${HOME}/.ollama}:/root/.ollama:ro

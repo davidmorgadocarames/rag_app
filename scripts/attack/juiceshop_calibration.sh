@@ -13,6 +13,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 source lib/common.sh
 
 target="${1:?usage: juiceshop_calibration.sh <juiceshop_base_url>}"
+# Juice Shop lives on its OWN isolated network (compose.juiceshop.yml's
+# secrag_attack_juiceshop_net), never secrag_attack_net (the secrag-attack target's network) —
+# every tool wrapper this script calls now joins --network "$ATTACK_NETWORK" (T22: network
+# reach), so this must point at Juice Shop's network, not the default.
+export ATTACK_NETWORK="${ATTACK_NETWORK:-secrag_attack_juiceshop_net}"
 attack_roe_guard "$target"
 run_dir="$(attack_run_dir)"
 attack_kill_switch_check "$run_dir"
