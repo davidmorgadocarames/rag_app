@@ -1638,6 +1638,11 @@ E2E_NONADMIN_ENROLL_EMAIL="e2e-nonadmin-enroll@example.test"
 # "needs-already-enrolled" spec is not just ugly, it is a real race. A dedicated,
 # `--with-mfa` account removes the race.
 E2E_SESSIONS_ADMIN_EMAIL="e2e-sessions-admin@example.test"
+# account-delete.spec.ts's own plain user, seeded directly for the SAME signup-velocity
+# reason as every other directly-seeded fixture above -- never `registerAndReachChat`.
+# Left genuinely unenrolled (no `--with-mfa`): that spec enrols + steps up MFA for real
+# through the UI itself before exercising the delete-my-data flow.
+E2E_ERASURE_EMAIL="e2e-erasure@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1903,7 +1908,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_NONADMIN_ENROLL_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_ADMIN_EMAIL" --role admin --with-mfa)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_ADMIN_EMAIL" --role admin --with-mfa) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ERASURE_EMAIL" --role user)
 }
 
 step_e2e() {
@@ -1999,6 +2007,13 @@ step_e2e() {
   # reuses E2E_PLAIN_USER_EMAIL's own session, same reasoning as stream-v2.spec.ts's own
   # comment above for why a mocked preview is used here instead of a real dormant-route
   # round trip).
+  # account-delete.spec.ts: added to this explicit list for the SAME "a spec not named here
+  # simply never executes" reason -- the delete-my-data dialog needs proof of the current
+  # password AND a fresh TOTP/recovery code; wrong proofs show an error without signing out,
+  # right proofs erase the account, and a double click sends exactly one DELETE. Runs through
+  # its own seeded E2E_ERASURE_EMAIL account (left unenrolled, enrols + steps up MFA for real
+  # through the UI), never a real `/auth/register` call (same signup-velocity-budget
+  # reasoning as every other directly-seeded fixture above).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -2020,13 +2035,14 @@ step_e2e() {
     E2E_REQPANEL_USER_EMAIL="$E2E_REQPANEL_USER_EMAIL" \
     E2E_NONADMIN_ENROLL_EMAIL="$E2E_NONADMIN_ENROLL_EMAIL" \
     E2E_SESSIONS_ADMIN_EMAIL="$E2E_SESSIONS_ADMIN_EMAIL" \
+    E2E_ERASURE_EMAIL="$E2E_ERASURE_EMAIL" \
     E2E_TOTP_SECRET="$E2E_TOTP_SECRET" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
       e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts \
-      e2e/model-picker.spec.ts)
+      e2e/model-picker.spec.ts e2e/account-delete.spec.ts)
   local rc=$?
 
   # DEC-170 (e2e-fake-llm): every spec above ran on the fake chat provider. The ONE
