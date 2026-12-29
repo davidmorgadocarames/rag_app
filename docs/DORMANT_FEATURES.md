@@ -108,8 +108,9 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
   the original gap).
 - **`launch_target` + the gate's exceeded-target warning**
   (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
-  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="15-P"`
-  (DA-cache-A-3).
+  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="16b-P"`
+  (DA-cache-A-3; moved from `15-P` once the Valkey/concurrency hardening it needs was
+  scheduled for 16b instead).
 - **Authenticated `/me/features`** (`backend/src/rag_app/api/me_features.py`,
   `frontend/lib/features.ts`): lists only `stage == "launched"` features, 401 with no
   session, never a dormant/retired id even to a logged-in caller.
@@ -129,14 +130,37 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
 ## Follow-up for `15-switches-be` (soft dependency, not done in this block)
 
 `rag_app.rollout` only builds the VALIDATION boundary ("launched ids only") -- the
-PERSISTENT store, the admin-panel UI, the per-user percentage/group evaluation and the audit
-log entry for every rollout change are all `15-switches-be`'s own table (the project's own
-execution plan notes that rollout rows live in the switches table). That block's write path
-must call
+PERSISTENT store, the admin-panel UI and the audit log entry for every rollout change are
+a separate, later table (the project's own execution plan notes that rollout rows
+live in the switches table). That later write path must call
 `validate_rollout_target` before every insert/update rather than re-deriving the rule.
+
+**Closed (2026-12-24):** the per-user percentage/group evaluation promised above is now
+built -- `rag_app.rollout.is_enabled_for` resolves `"percentage"`/`"groups"` server-side,
+per caller; `GET /me/features`'s new `enabled_for_me` field carries that answer to the
+frontend. The validation boundary itself also gained a `switchable` opt-in
+(`FeatureEntry.switchable`, default `False`): a rollout write/read now only ever applies to
+a feature that has explicitly opted in -- every security/privacy/stack/admin control never
+does, by construction, closing a gap a follow-up review found (rollout was writable for ANY
+launched id, including `identity-mfa`/`privacy-asynchronous-erasure`/`admin-api`, with
+nothing in the request path actually reading it). See `docs/adr/adr_phase15_switches.md`'s
+"Rollout enforcement" section for the full design.
 
 ## Self-reported boundaries (not hidden)
 
+- **Fixed.** `security_signoff._GRANDFATHERED_IDS` used to be COMPUTED from `REGISTRY` at
+  import time (every id already `stage == "launched"`) rather than a frozen literal --
+  flipping any dormant entry's own `stage` to `"launched"` in source swept it into the
+  grandfather set automatically on the next process start, so the real sign-off check never
+  fired for a genuine launch. Now a literal, pinned by an exact-size test the same way
+  `_DOD_GRANDFATHERED_IDS` already is -- only a reviewed edit can ever change it, and it may
+  only shrink. Alongside this, every `register_router` id that ships real product code now
+  has a matching `REGISTRY` entry too, closing a second, related gap: a feature with NO
+  `REGISTRY` entry at all was structurally invisible to `check_signoffs`, whatever its own
+  `stage`. `NOT_IN_REGISTRY` is the explicit allow-list for the ids that genuinely stay off
+  (the permanent `dummy-feature` fixture, and the handful of "core" routers registered
+  directly in `create_app()` before this convention existed, already covered by the older
+  `router_tags` tag-claim check instead).
 - **Fixed (gaps-sec, 2026-12-15 -- was a self-reported boundary).**
   `rag_app.security_signoff.feature_code_hash` used to fall back to a stable identity string
   for a route-only feature (no `modules` listed), so a change to its actual route handler
@@ -149,9 +173,11 @@ must call
   itself is unchanged for that narrower, genuinely-code-free case.
   `backend/tests/test_dormant_security_signoff.py` proves a route-only entry's hash now
   changes when its module's source changes.
-- `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
-  visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
-  10%") is `15-switches-be`'s own server-side answer, not built here.
+- **Fixed (2026-12-24 -- was a self-reported boundary).**
+  `isFeatureVisible` (`frontend/lib/features.ts`) used to treat `"percentage"`/`"groups"`
+  rollout as unconditionally visible, with no per-user evaluation at all. It now reads the
+  backend's own server-computed `enabled_for_me` field directly (`rag_app.rollout.
+  is_enabled_for`) -- the per-user answer this note used to say was not built is.
 - "Only the orchestrator may edit `rag_app.security_signoff.SIGNOFFS`" is a PROCESS rule
   today (reviewed commit), not yet CODEOWNERS-enforced -- `15-OSS-gh` (T15.12.1) is where
   that enforcement lands.

@@ -53,8 +53,26 @@ from typing import Literal
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
-from rag_app.db.models import Switch, User
-from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
+from rag_app.alerts.events import sanitise_free_text
+from rag_app.db.models import Department, Switch, User
+from rag_app.rollout import (
+    DEPARTMENT_GROUP_PREFIX,
+    ROLE_GROUP_PREFIX,
+    ROLLOUT_MODES,
+    RolloutMode,
+    validate_rollout_target,
+)
+
+# The fixed half of a rollout `groups` row's vocabulary -- a
+# user's OWN role, never a second source of truth for "what roles exist" (duplicated here,
+# not imported from `rag_app.authz.ROLE_PERMISSIONS`, specifically to avoid a real import
+# cycle: `authz` imports `rag_app.api.auth`, which imports `rag_app.api.deps`, which imports
+# THIS module -- see `rollout.require_rollout`'s own docstring for the same constraint).
+# Namespaced with `ROLE_GROUP_PREFIX` (DA review): a department whose code happens to equal
+# a role name (e.g. one literally coded "admin") must never satisfy a role-scoped group.
+_VALID_ROLE_GROUPS: frozenset[str] = frozenset(
+    {f"{ROLE_GROUP_PREFIX}user", f"{ROLE_GROUP_PREFIX}admin"}
+)
 
 SwitchCategory = Literal["chat", "agent_tools", "accounts", "email", "models", "general", "rollout"]
 
@@ -75,6 +93,13 @@ TOGGLE_MODES: tuple[str, ...] = ("on", "off")
 ROLLOUT_CATEGORY: SwitchCategory = "rollout"
 
 MAX_PERCENTAGE = 100
+
+# ``reason`` is an admin-typed free-text field (``api.admin_requests``/``api.admin_switches``
+# both forward a request body straight through to :func:`set_switch`) with no caller-side
+# sanitisation of its own -- stripped and length-capped here, the one place every caller
+# (including this module's internal, caller-controlled callers) goes through, same reused
+# control/line-break/bidi denylist as ``rag_app.alerts.events``'s own kind/detail fields.
+_MAX_REASON_LEN = 500
 
 
 class SwitchValidationError(ValueError):
@@ -223,8 +248,21 @@ def rollout_id(feature_id: str) -> str:
 # --- validation (the one gate every write goes through) ------------------------------------
 
 
+def _valid_group_codes(session: Session) -> frozenset[str]:
+    """The full vocabulary a rollout ``groups`` row may reference right now -- the
+    fixed, namespaced role names plus every department ``code`` that currently exists,
+    namespaced the SAME way `rag_app.rollout._user_group_codes` reads a caller's own
+    membership (data-driven, per ``Department``'s own docstring: a future department is a
+    seeded row, never a code change). Queried at WRITE time only (an admin action, not a
+    per-request hot path) so a typo'd or since-deleted department code is refused
+    immediately rather than silently matching nobody forever."""
+    codes = session.scalars(select(Department.code)).all()
+    return _VALID_ROLE_GROUPS | frozenset(f"{DEPARTMENT_GROUP_PREFIX}{code}" for code in codes)
+
+
 def _validate(
     *,
+    session: Session,
     switch_id: str,
     category: str,
     mode: str,
@@ -255,6 +293,12 @@ def _validate(
         if mode == "groups":
             if not groups:
                 raise SwitchValidationError("rollout mode 'groups' needs a non-empty group list")
+            unknown = sorted(set(groups) - _valid_group_codes(session))
+            if unknown:
+                raise SwitchValidationError(
+                    f"rollout mode 'groups' has unknown group(s): {', '.join(unknown)}"
+                    " (must be a role name or an existing department code)"
+                )
         elif groups:
             raise SwitchValidationError("groups is only meaningful for mode='groups'")
         return
@@ -382,9 +426,18 @@ def set_switch(
     NOT settable through any HTTP request body -- ``rag_app.api.admin_switches``'s
     ``SetSwitchRequest``/``rag_app.api.admin_requests``'s ``RequestActionRequest`` have no
     such field, so the only Python caller that can pass it is
-    ``rag_app.accounts.inactivity``'s own cycle."""
+    ``rag_app.accounts.inactivity``'s own cycle.
+
+    ``reason`` is also sanitised (control/line-break/bidi chars stripped, length capped at
+    :data:`_MAX_REASON_LEN`) before it reaches the row -- the admin-typed free text never
+    reaches a DB column, a future log line or an audit row unescaped."""
     _validate(
-        switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
+        session=session,
+        switch_id=switch_id,
+        category=category,
+        mode=mode,
+        percentage=percentage,
+        groups=groups,
     )
     if (
         admin_user_id is not None
@@ -405,7 +458,7 @@ def set_switch(
     row.mode = mode
     row.percentage = percentage
     row.groups = list(groups) if groups else None
-    row.reason = reason
+    row.reason = sanitise_free_text(reason, max_len=_MAX_REASON_LEN) if reason is not None else None
     row.admin_user_id = admin_user_id
     row.deactivation_kind = deactivation_kind
     row.expires_at = expires_at

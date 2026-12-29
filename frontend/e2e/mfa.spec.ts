@@ -14,9 +14,15 @@ test("starting MFA enrolment renders a QR code, Enter submits the confirm/step-u
   const email = uniqueEmail("mfa");
   const password = "correct-horse-battery-staple";
   await registerAndReachChat(page, email, password);
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account has no enabled MFA record yet,
+  // so login() now routes it HERE instead of /chat -- this is the forced-enrolment screen
+  // itself, which is exactly what this test exercises next (the explicit `page.goto` right
+  // below is now a harmless no-op, kept so this test does not depend on the exact redirect
+  // timing).
+  await expect(page).toHaveURL(/\/account\/security$/);
 
   await page.goto("/account/security");
+  await page.getByLabel(/Confirm your current password/).fill(password);
   await page.getByRole("button", { name: "Start enrolment" }).click();
 
   const qr = page.getByTestId("mfa-qr-code");

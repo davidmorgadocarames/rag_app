@@ -263,13 +263,26 @@ def test_load_block_ip_cache_at_startup_never_raises_even_on_total_failure(
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
     """Same test-harness convention as ``test_switches_api.py``'s own helper of the same
-    name: a session's ``mfa_verified_at`` is set DIRECTLY, no TOTP round trip."""
+    name: a session's ``mfa_verified_at`` is set DIRECTLY, no TOTP round trip.
+
+    T15.24.1: ``ensure_mfa_enrolled`` is unconditional -- ``get_current_user``'s login-MFA
+    gate now refuses EVERY route for an account with no enabled ``UserMfa`` record at all,
+    regardless of ``stepped_up``. ``stepped_up=False`` stamps ``mfa_verified_at`` in the
+    PAST (decayed past ``MFA_STEP_UP_TTL_MINUTES``) rather than never -- this session still
+    satisfies the (non-decaying) login-MFA gate, so the 403 this helper's callers expect
+    keeps coming from the ADMIN step-up check this test actually exercises, not from the
+    broader login gate."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"block-ip-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {

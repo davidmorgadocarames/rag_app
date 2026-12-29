@@ -6,6 +6,7 @@ no TOTP round trip)."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import uuid
 
@@ -21,7 +22,7 @@ from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
-from rag_app.db.models import AdminAction, User
+from rag_app.db.models import AdminAction, Switch, User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS
 from rag_app.request_log import store as request_log_store
@@ -47,12 +48,20 @@ def _client() -> TestClient:
 
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {
@@ -66,12 +75,19 @@ def _admin_headers_and_id(
 ) -> tuple[dict[str, str], uuid.UUID]:
     """Same as :func:`_admin_headers` but also returns the created admin's own id -- the
     last-active-admin and self-block-ip guard tests below need to act AS that admin against
-    a request-log row that names the admin's own account/IP."""
+    a request-log row that names the admin's own account/IP.
+
+    ``ensure_mfa_enrolled`` is unconditional, same as ``_admin_headers`` -- the login-MFA gate
+    refuses every route for an account with no enabled ``UserMfa`` row at all, regardless of
+    ``stepped_up``."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         admin_id = user.id
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, admin_id)
         if stepped_up:
             set_mfa_verified(session, raw)
         session.commit()
@@ -113,6 +129,35 @@ def _add_log_row(db_engine: Engine, **kwargs: object) -> uuid.UUID:
         record = request_log_store.record_request(session, **kwargs)  # type: ignore[arg-type]
         session.commit()
         return record.id
+
+
+def _switchable_fixture_feature_id(monkeypatch: pytest.MonkeyPatch) -> str:
+    """No real launched feature is switchable today (``test_rollout_never_switchable.py``'s
+    own pinned contract) -- the success-path test below needs a rollout target that CLEARS
+    ``validate_rollout_target`` without ever flipping a real, security-relevant entry to
+    switchable. Same pattern as ``test_rollout_enforce.py``'s own fixture-router helper:
+    patches a throwaway, switchable, launched entry into ``rag_app.rollout``'s own
+    ``REGISTRY`` binding, which it reads at call time (never a module-level default), so the
+    patch is visible to the real ``switch_off_feature`` write path."""
+    import rag_app.rollout as rollout_module
+    from rag_app.features import REGISTRY
+
+    feature_id = f"__test_fixture_reqpanel_{uuid.uuid4().hex[:8]}__"
+    fixture_entry = dataclasses.replace(
+        REGISTRY[0],
+        id=feature_id,
+        name="Fixture",
+        docs="n/a",
+        stage="launched",
+        dev_only=False,
+        switchable=True,
+        health_probe=None,
+        metrics=(),
+        router_tags=(),
+        modules=(),
+    )
+    monkeypatch.setattr(rollout_module, "REGISTRY", REGISTRY + (fixture_entry,))
+    return feature_id
 
 
 # --- GET filters -------------------------------------------------------------------------
@@ -362,7 +407,36 @@ def test_block_ip_action_409s_on_the_acting_admins_own_current_ip(db_engine: Eng
 # --- actions: switch_off_feature ------------------------------------------------------------
 
 
-def test_switch_off_feature_action_disables_a_launched_feature(db_engine: Engine) -> None:
+def test_switch_off_feature_action_disables_a_launched_feature(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client()
+    headers = _admin_headers(db_engine, stepped_up=True)
+    request_id = _add_log_row(db_engine, kind="chat", result="ok")
+    feature_id = _switchable_fixture_feature_id(monkeypatch)
+
+    response = client.post(
+        f"/admin/requests/{request_id}/actions",
+        headers=headers,
+        json={"action": "switch_off_feature", "feature_id": feature_id},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["switch_id"] == f"rollout:{feature_id}"
+
+    with Session(db_engine) as session:
+        assert switch_store.rollout_mode(session, feature_id) == "off"
+
+    cleanup = client.delete(f"/admin/switches/rollout:{feature_id}", headers=headers)
+    assert cleanup.status_code == 200, cleanup.text
+
+
+def test_switch_off_feature_action_400s_for_a_non_switchable_feature(db_engine: Engine) -> None:
+    """``stack-health-endpoint`` is launched but never opted into ``switchable`` (a
+    security/infra control by this module's own pinned contract, see
+    ``test_rollout_never_switchable.py``) -- the quick admin action must refuse it exactly
+    like the dedicated admin-switches route does: a 400 naming "not switchable", no switch
+    row written, and no admin_action audit row (the write and the audit call both happen
+    only after validation succeeds -- a refused action must never partially apply)."""
     client = _client()
     headers = _admin_headers(db_engine, stepped_up=True)
     request_id = _add_log_row(db_engine, kind="chat", result="ok")
@@ -372,14 +446,25 @@ def test_switch_off_feature_action_disables_a_launched_feature(db_engine: Engine
         headers=headers,
         json={"action": "switch_off_feature", "feature_id": "stack-health-endpoint"},
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["switch_id"] == "rollout:stack-health-endpoint"
+    assert response.status_code == 400
+    assert "not switchable" in response.text
 
     with Session(db_engine) as session:
-        assert switch_store.rollout_mode(session, "stack-health-endpoint") == "off"
-
-    cleanup = client.delete("/admin/switches/rollout:stack-health-endpoint", headers=headers)
-    assert cleanup.status_code == 200, cleanup.text
+        assert (
+            session.scalar(
+                select(Switch).where(Switch.switch_id == "rollout:stack-health-endpoint")
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(AdminAction).where(
+                    AdminAction.action == "request_action:switch_off_feature",
+                    AdminAction.target == str(request_id),
+                )
+            )
+            is None
+        )
 
 
 def test_switch_off_feature_action_400s_without_a_feature_id(db_engine: Engine) -> None:

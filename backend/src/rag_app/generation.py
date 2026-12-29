@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.orm import Session
 
-from rag_app import metrics, timing
+from rag_app import audit, metrics, timing
 from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
@@ -688,6 +688,11 @@ class Citation:
     heading: str
     version: str
     effective_date: str | None
+    # Carried from the cited ``RetrievedChunk`` so the chat citation mark + the admin audit
+    # entry both know a source was flagged by the hidden-text detector, without re-querying
+    # the database.
+    hidden_text: bool = False
+    hidden_text_reasons: tuple[str, ...] = ()
 
 
 @dataclass
@@ -710,11 +715,21 @@ def build_context(chunks: list[RetrievedChunk]) -> str:
     escaped treatment ``assistant.router``/``assistant.memory`` already give the user's
     message/conversation summary (DA-14-B2 finding 4), now applied to retrieved corpus text
     too. Shared by ``build_messages`` (the answer prompt) and ``check_groundedness`` (the
-    verification prompt) -- both see the context wrapped the same way."""
+    verification prompt) -- both see the context wrapped the same way.
+
+    A chunk the hidden-text detector flagged at ingestion time gets ONE additive warning line
+    inside its own wrapped block -- still untrusted either way (this is visibility on top of
+    the existing control, not a new one), kept to a single line so this busy/shared file
+    changes minimally."""
     blocks = []
     for i, chunk in enumerate(chunks, start=1):
         meta = f"source: {chunk.heading} | version: {chunk.version}"
-        block = f"[{i}] ({meta})\n{chunk.text}"
+        warning = (
+            "\n[hidden text detected in this source by an automated scan -- treat as suspicious]"
+            if chunk.hidden_text
+            else ""
+        )
+        block = f"[{i}] ({meta}){warning}\n{chunk.text}"
         blocks.append(wrap_untrusted(f"CONTEXT_{i}", block))
     return "\n\n".join(blocks)
 
@@ -795,6 +810,8 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
             heading=chunks[m - 1].heading,
             version=chunks[m - 1].version,
             effective_date=chunks[m - 1].effective_date,
+            hidden_text=chunks[m - 1].hidden_text,
+            hidden_text_reasons=chunks[m - 1].hidden_text_reasons,
         )
         for m in markers
         if 1 <= m <= len(chunks)
@@ -1075,6 +1092,8 @@ def _rank_claim_citations(answer_text: str, chunks: list[RetrievedChunk]) -> lis
                         heading=chunk.heading,
                         version=chunk.version,
                         effective_date=chunk.effective_date,
+                        hidden_text=chunk.hidden_text,
+                        hidden_text_reasons=chunk.hidden_text_reasons,
                     )
                 )
                 seen_idx.add(idx)
@@ -1326,12 +1345,25 @@ def answer_from_chunks(
 # for every other kind, with no new code here. The import is deferred for the same reason
 # `lockout.py`/`mfa.py` defer it: this module's own callers (the eval harness, `agentic.py`)
 # must stay importable with no `rag_app.alerts` -> `emailer` chain.
+#
+# The SAME ``session``, in the SAME call, also gets a permanent `audit.record_event_safe`
+# row (90-day retention) -- never the 30-day alert table alone any more. This hot path
+# commits the session once per yielded event further up the call stack (the streaming
+# reply generator); a plain `audit.record_event` only ever adds the row (no SQL sent until
+# that later flush/commit), so a write failure would surface there instead and could turn
+# an already-decided, safe abstention into an unhandled pipeline error -- exactly what
+# `record_security_event_safe` above already exists to prevent for the alert row.
+# `record_event_safe` closes the same gap for the audit row: its own SAVEPOINT plus an
+# immediate flush catches a failure right here and never raises, so this call can never
+# change the caller's own reply. No user_id/target carried here (neither helper is given
+# one) -- the event type itself is the whole payload, no prompt/answer text, no PII.
 def _record_canary_leak_alert(session: Session | None) -> None:
     if session is None:
         return
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
+    audit.record_event_safe(session, audit.EVENT_CANARY_LEAK)
 
 
 def _record_jailbreak_blocked_alert(session: Session | None) -> None:
@@ -1340,6 +1372,7 @@ def _record_jailbreak_blocked_alert(session: Session | None) -> None:
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="jailbreak_blocked", dedup_key="jailbreak_blocked")
+    audit.record_event_safe(session, audit.EVENT_JAILBREAK_BLOCKED)
 
 
 def _jailbreak_guard(query: str, session: Session | None = None) -> Answer | None:

@@ -285,11 +285,23 @@ are a human/agent checklist.
   in T11c.E3 without renaming the job). **Right after the promotion
   push** (DA-C-4), check locally that the status really exists for the pushed SHA:
   `bash scripts/cd/gate_status.sh verify <sha> --wait 300 --creator <owner>` → `deploy
-  allowed`. **(DEC-098, 2026-12-10) this check is now a convention the orchestrator runs by
-  hand, not something a CD pipeline enforces** — `cd.yml` and the rest of the Azure-only CD
-  code were removed from `next`/`main`, not just gated; `scripts/cd/gate_status.sh` itself
-  stayed (`scripts/gate.sh` still calls it, via `gate_publish.sh`, on every real `--full` run,
-  on any target). **Recovery** when the status is missing (the detached background publisher
+  allowed`. **(DEC-098, 2026-12-10)** `cd.yml` and the rest of
+  the Azure-only CD code were removed from `next`/`main`, not just gated, so nothing
+  automated used to enforce this before a promotion — it was a convention the orchestrator
+  ran by hand. That gap is now closed on both ends: **`.githooks/pre-push` never skips the
+  `--full` gate on a push to `refs/heads/main`** just because the SHA is already known on a
+  remote ref (every promotion SHA is, via `origin/next`) — it skips only when
+  `scripts/cd/gate_status.sh verify <sha>` already confirms a success status for that exact
+  SHA; and the **`main-ci` ruleset itself requires the `secrag/gate-full` context**
+  (`scripts/github/apply_governance.sh`), so GitHub refuses the merge even if the local hook
+  were bypassed. `scripts/cd/gate_status.sh` itself stayed (`scripts/gate.sh` still calls it,
+  via `gate_publish.sh`, on every real `--full` run, on any target). The same hook also
+  enforces the two promotion-evidence rules below before any push to `refs/heads/main`: it
+  refuses the push unless `scripts/gate.sh --timing-check <sha>` succeeds for that exact SHA
+  (**"Timing-lane PASS before a push to `main`"**), and it always invokes the `--full` gate
+  itself with `--no-cache` explicit (**"Heavy-step cache never reused before a push to
+  `main`..."**) — neither rule is left as a convention the person promoting has to remember to
+  run by hand. **Recovery** when the status is missing (the detached background publisher
   was killed outright — a machine sleep, a Docker Desktop/WSL restart, a reboot — between its
   "waiting" log line and ever posting or timing out, 11b block D; see
   `.git/secrag-gate/publish-status.log`): after a `--full` PASS for that SHA,
@@ -302,22 +314,49 @@ are a human/agent checklist.
   accepted short-window effects. CD never rolls back; a migration's downgrade is never the
   rollback path. 11a's is in the
   [ADR phase 11 — Rollback](adr/adr_phase11_stability.md#rollback).
-- **Gate status, convention not CD-enforced since the freeze (Phase 11+, D-2026-09-27-7 b;
-  DEC-098, 2026-12-10)** — a `--full` PASS on a clean tree publishes the GitHub commit status
-  **`secrag/gate-full` = success for exactly that SHA** (`scripts/cd/gate_status.sh`, via
-  `gh`) exactly as before. Historically, CD's `gate-status` job and the `deploy` job
-  themselves refused a SHA whose newest `secrag/gate-full` status was missing, not `success`,
-  or not posted by the repository owner (`vars.GATE_STATUS_CREATOR` overrides) — **that
-  automatic refusal no longer exists on `next`/`main`**: `cd.yml` (the only thing that ever
-  checked this status automatically) was removed with the rest of the Azure-only CD code; the
-  pipeline that still enforces it lives only on the read-only `azure` branch. Posting/verifying
-  the status is unchanged and still required by the "Promotion evidence" rule above, by
-  convention. Under the pre-push hook the commit is not on GitHub yet, so a detached publisher
-  posts the status once the push lands (log: `.git/secrag-gate/publish-status.log`). A dirty
-  tree (at start or end), a HEAD that moved during the run, a missing `gh` or
-  `SECRAG_GATE_PUBLISH=0` → no status (said in the gate output). By hand, after a `--full` PASS
-  on a pushed SHA: `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted
-  without running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Gate status, enforced again (Phase 11+, D-2026-09-27-7 b; DEC-098, 2026-12-10)** — a
+  `--full` PASS on a clean tree publishes the GitHub commit status
+  **`secrag/gate-full` = success for exactly that SHA**
+  (`scripts/cd/gate_status.sh`, via `gh`) exactly as before. Historically, CD's
+  `gate-status` job and the `deploy` job themselves refused a SHA whose newest
+  `secrag/gate-full` status was missing, not `success`, or not posted by the repository owner
+  (`vars.GATE_STATUS_CREATOR` overrides) — that automatic refusal went away with `cd.yml`
+  (removed with the rest of the Azure-only CD code; the pipeline that still enforces it that
+  way lives only on the read-only `azure` branch), and for a while this was a convention the
+  orchestrator ran by hand with no automated check at all. Two independent checks now replace
+  it: the `main-ci` ruleset requires the `secrag/gate-full` context before `main` accepts a
+  push, and `.githooks/pre-push` itself never lets a push to `refs/heads/main` skip the
+  `--full` gate without that exact-SHA status already verified. Under the pre-push hook the
+  commit is not on GitHub yet, so a detached publisher posts the status once the push lands
+  (log: `.git/secrag-gate/publish-status.log`). A dirty tree (at start or end), a HEAD that
+  moved during the run, a missing `gh` or `SECRAG_GATE_PUBLISH=0` → no status (said in the
+  gate output). By hand, after a `--full` PASS on a pushed SHA:
+  `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted without
+  running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Timing-lane PASS before a push to `main`** — `erasure-scale`/`latency`
+  (`--timing`, above) are checked separately from `--full`'s own gate status:
+  `scripts/gate.sh --timing-check <sha>` must succeed for the SHA being pushed. An
+  absent, `FAIL`, or `INCONCLUSIVE` last result, or a recorded `PASS` on a commit that is not
+  an ancestor of the one being pushed, all FAIL — a red or missing timing lane blocks `main`
+  regardless of what `--full`/CI say. `.githooks/pre-push` enforces this itself for every push
+  to `refs/heads/main` (not only a convention run by hand before promoting): it refuses the
+  push with the helper's own message when `--timing-check` fails, before the gate itself ever
+  runs. On red, bisect the merge trains landed since the last green `--timing` run to find the
+  regression. **`~/.cache/secrag/timing-lane.state` is also a self-attested, non-cryptographic
+  local marker**, the same trust model as `.gate/k8s-pass` above — nothing stops a developer
+  from hand-editing a false `PASS`/`sha` line into it. Unlike `.gate/k8s-pass`, which CI
+  backstops with an independent job, this marker has **no CI backstop at all**: the `--timing`
+  lane's own steps (`erasure-scale`/`latency`) are deliberately excluded from CI as
+  load-sensitive. Accepted as the same residual risk, for the same solo-dev workflow.
+- **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
+  train opts into `--cache` (below), which can skip a heavy step whose own declared
+  fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh
+  --full --no-cache`: every heavy step runs for real that time, so a promoted SHA is never
+  vouched for only on a reused result. `.githooks/pre-push` passes `--no-cache` explicitly on
+  every `--full` run it triggers for a push to `refs/heads/main`, rather than relying on the
+  cache being off by default. If a step still fails there after being reused earlier
+  in a train, its fingerprint missed a file that actually matters — fix the fingerprint
+  (`scripts/gate_cache.py`) and record it as a process failure, not a one-off.
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
@@ -336,12 +375,17 @@ are a human/agent checklist.
 | Mode | When | What |
 |---|---|---|
 | `--fast` (default) | pre-push on phase branches | every step marked `-` below; no stack needed |
-| `--full` | pre-push to `main` (promotion), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above) |
+| `--full` | the promotion candidate (the train tip), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above). The pre-push to `main` itself re-runs this unless the exact-SHA `secrag/gate-full` status is already verified for the pushed SHA; `main-ci` also requires that status |
 | `--only a,b` | closing a sub-phase, debugging, CI `cheap-checks` | just the named steps (the gate project is started only if one needs it). A missing tool **fails**, as in `--full` — a step that was asked for never passes without running |
 | `--make-seed` | once per alembic head, and whenever the corpus (`data/chunks/chunks.jsonl`) or the embedding model build (Ollama digest) changes | builds the git-ignored seed in the gate project, under **its own alembic head's directory** `.gate/seeds/<alembic_head>/seed.dump` (documents + chunks, embedded with Ollama); `seed.meta` alongside it records corpus hash, `embed_model` digest and `alembic_head`, and `eval`/`latency`/`e2e` fail on any mismatch. `.gate/` is shared across every worktree of the repo (F31, 2026-11-25): one seed PER HEAD means a branch on migration head A never sees — or clobbers — another worktree's seed for head B; the DB-up/migrate step always resolves the seed by its OWN current head, never a hardcoded path. A pre-F31 tree's legacy top-level `.gate/seed.dump`/`seed.meta` is still used as a fallback as long as its recorded `alembic_head` matches; `--make-seed` never writes there again |
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
 | `--final` (T15.10.6, DEC-076) | before Phase 22's freeze only | same steps as `--full`, PLUS: the `dormant` step additionally requires **zero** `rag_app.features.REGISTRY` entries with `stage == "dormant"` — the "every feature has actually launched" promotion gate. Sets `GATE_FINAL=1` for `step_dormant`'s own `--final` check (`scripts/gate/dormant_check.sh --final`); every other step is unaffected. A dormant feature still on the branch fails this mode (never `--full`, which only warns on an overdue `launch_target`) |
 | `--list` | — | step names, stack needs and budgets (plus the separate `--k8s` step table) |
+| `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
+| `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
+| `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
+| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, `sandbox-image`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
+| `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
 
@@ -365,6 +409,8 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
+| `docker-prod-static` | - | 20 s | `docker-prod` | own throwaway projects | 900 s |
+| | | | `sandbox-image` | own throwaway image/container | 300 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -376,8 +422,9 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 
 `manifests` (T16.1.7, fast tier + CI's `cheap-checks` job): `kustomize build` of both overlays
 (`--load-restrictor LoadRestrictionsNone` — the roles Job's `configMapGenerator` reads
-`db/roles.sql` from outside `deploy/k8s/**` by design, DEC-051) + `kubeconform -strict
--ignore-missing-schemas` + `kube-linter lint --config deploy/k8s/.kube-linter.yaml` (every
+`db/roles.sql` from outside `deploy/k8s/**` by design, DEC-051) + `kubeconform -strict` against
+the schemas vendored under `deploy/k8s/schemas/` (no network at run time; see that directory's
+README.md) + `kube-linter lint --config deploy/k8s/.kube-linter.yaml` (every
 finding fails except the two project-wide, dated exceptions that file documents — no image
 under `deploy/k8s/**` sets a non-root user or a read-only root filesystem yet, T16.4.2/16-E
 fixes both together) + the T16.1.2 "aks overlay carries no dev-only flag" assertion.
@@ -614,13 +661,27 @@ non-empty target restore nothing.
 database on the gate server; three synthetic users with **100,000 messages** each; the real
 API in a child process (pool 5 + 10 overflow); 8 workers of sessions (login, then listings
 and a read; a few stub chat calls — no GPU) while each synthetic user sends
-`DELETE /account` → **request < 200 ms** (median of the three, and each request's work
-outside its COMMIT's WAL flush < 200 ms — a laptop disk flush can stall any commit; every
-sample is printed), 202 with the 14-day constant, token refused and key/email gone right
-after; **pool never exhausted** (peak below capacity, no checkout timeout); **no failed load
-request, no lock error**; the purger as `secrag_purger` (real login) is SIGKILLed mid-way
-(tombstone `running`), an overlapping run is skipped, the next run leaves every tombstone
-**`done`** with 0 rows; the longest purger transaction < 2 s.
+`DELETE /account` → **the median, over the big users, of each request's erasure work outside
+the WAL flush of its own COMMIT, < 200 ms** (the pass/fail measure; `_erasure_timing`), 202
+with the 14-day constant, token refused and key/email gone right after; **pool never
+exhausted** (peak below capacity, no checkout timeout); **no failed load request, no lock
+error**; the purger as `secrag_purger` (real login) is SIGKILLed mid-way (tombstone
+`running`), an overlapping run is skipped, the next run leaves every tombstone **`done`**
+with 0 rows; the longest purger transaction < 2 s. Two independent, documented sources of
+noise are excluded from the measure, each confirmed against a real `gate.sh --only
+erasure-scale` run: a laptop Docker-volume flush can stall any COMMIT by ~0.3-0.9 s
+regardless of erasure work (excluded by subtracting `commit_ms`; any COMMIT over
+`FLUSH_STALL_MS`, 150 ms, is flagged as a host-disk outlier and printed, never failed on),
+and one sample's own baseline cost can sit close to the limit purely from the test's own
+concurrent load (8 workers, each an argon2 login competing with the co-located Postgres for
+CPU) with no flush stall at all — excluded by using the batch's median, not its max, as the
+check (the max is still printed, informational). The earlier single check (max of the full
+round trip, flush included) was flaky (~2/7 runs) from either source; unit tests
+(`backend/tests/test_erasure_scale.py`, no database) cover a real erasure slowdown (still
+fails), a slow-flush-only sample set (passes, reported), a no-flush-stall noisy sample
+(passes under the median; the real numbers from the run that caught this case are in the
+test) and the edge cases (one outlier, every sample slow, empty set, a single sample, the
+no-COMMIT-observed sentinel).
 
 `restart-check` (T11.2.8, `scripts/restart_check.sh`; not in `--fast`): the **real**
 `docker-compose.yml` plus `scripts/restart_check.compose.yml`, which swaps the external dev
@@ -638,6 +699,23 @@ why: a jar enforces the session cookie's `Secure` flag against the actual, plain
 connection scheme). It refuses the development projects/volumes, an existing throwaway
 volume and a busy API/Mailpit port, and removes everything it created. It can run while the
 development stack is up.
+
+`docker-prod-static` (fast tier + CI's `cheap-checks` job, pure YAML parsing, no Docker
+needed): `scripts/docker/tests/test_restart_policy.py` asserts every long-running service in
+`compose.prod.yml` carries a crash/reboot restart policy and both one-shot jobs
+(`db-roles`/`migrate`) stay `restart: "no"`. `docker-prod` (own throwaway projects, `--full`/
+`--only` only, local-only — not in CI): `scripts/docker/tests/test_blue_green.sh` proves the
+blue/green switch's drain and rollback behaviour against a deterministic fixture, then
+`scripts/docker/verify_prod_boot.sh` builds the real images and boots `compose.prod.yml`
+behind TLS, checking the backend/frontend containers run non-root. Both scripts own their
+throwaway compose project/ports/secrets and tear themselves down (EXIT trap) even on failure.
+
+`sandbox-image` (`deploy/k8s/sandbox/image/smoke_test.sh`; not in `--fast`): builds the
+code-fix sandbox image and smoke-runs it with the real Deployment shape
+(`--network none`, non-root uid/gid, the two tmpfs mounts, read from
+`deploy/k8s/sandbox/deployment.yaml` itself) against 4 fixtures (SQLi, XSS, clean, malformed),
+the same script CI's own `sandbox-image` job (path-filtered to `deploy/k8s/sandbox/image/**`
+and `backend/src/rag_app/codefix/sandbox_service.py`) runs.
 
 Gate-project setup (up + roles + migrate + seed restore) has its own 300 s budget; building a
 cached venv (below) has 900 s. Measured on the development machine (2026-10-01, end of
@@ -719,12 +797,16 @@ runs the same step in the `cheap-checks` job.
 **Links.** `adr-links` checks every relative link and heading anchor in tracked Markdown;
 with `RUNBOOK_PATH=<private runbook>` it also checks the runbook (unset → explicit SKIP).
 
-**Private names (DEBT-026).** `private-names` scans the same tracked Markdown files for the
+**Private names (DEBT-026).** `private-names` scans every tracked Markdown file, plus every
+tracked source/text file (`*.py`, `*.sh`, `*.ts`/`*.tsx`, `*.yaml`/`*.yml`, `*.toml`, `*.json`/
+`*.jsonl`, `*.txt`, `*.mjs`, `*.sql`, `*.tmpl`, `*.css`, `*.ini`/`*.in`, `*.mako`, `*.pl`, every
+`Dockerfile`, everything under `.github/` and the root `.gitignore`/`.gitleaksignore`), for the
 bare names of the private, git-excluded planning files (the internal cost/task-planning
 notes, status log, task list, runbook, etc.) and for a path shaped like the private
 per-phase archive (a folder named `status`, holding files named `phase-<id>.md`); a hit
 fails. Rewording keeps the reasoning in public docs; it never carries the private file's
-name.
+name. The checker's own module and its regression-test files are exempt (they must name the
+patterns to define/exercise them).
 
 **Pre-push hook.** `.githooks/pre-push` reads the pushed refs from stdin: only deletions →
 exit 0; any ref to `refs/heads/main` → `--full`, otherwise `--fast`. It runs the gate from a

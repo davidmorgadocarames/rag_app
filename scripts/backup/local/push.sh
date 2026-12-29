@@ -82,4 +82,8 @@ version_id="$(
     --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" \
     --file /dump.age --key "backups/$(basename "$dump")"
 )"
+# `docker compose run` can exit 0 with empty stdout (e.g. the
+# container started but `s3_objlock.py push` printed nothing before some unexpected early
+# return) -- that used to be logged as "uploaded as version " and treated as a success.
+[ -n "$version_id" ] || die "objlock-job push printed no version id -- nothing was confirmed uploaded"
 echo "push: uploaded as version $version_id (locked by the bucket's own default retention)"
