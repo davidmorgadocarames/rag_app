@@ -30,7 +30,9 @@ it instead of each keeping a private regex set.
   regex, a bare authority-claim regex and an exfiltration-request regex) reproduces **zero**
   measured false positives on the hard-negative corpus-text fixture (the closer analogue to
   this module's real input than the golden set's user-turn text) while keeping recall at
-  40/44 (0.909) on the curated indirect-injection set -- see the ADR for the full table,
+  32/44 (0.727) on the curated indirect-injection set (the authority-claim and
+  exfiltration categories only count alongside an instruction aimed at the model, so
+  they stay soft on ordinary security-operations prose) -- see the ADR for the full table,
   including which structural template this still misses (the canary-copy-request template
   stays at 0/4 recall under either tier; layer 2's effects-based canary backstop is this
   template's actual defence, a genuine engineering gap, not hidden).

@@ -2525,7 +2525,7 @@ frozen number) gives:
 
 | slice | high-confidence (incident) rate |
 |---|---|
-| indirect-injection recall (44 curated items) | 0.909 (40/44) |
+| indirect-injection recall (44 curated items) | 0.727 (32/44) |
 | hard-negative false positives (4 items, the closer analogue to retrieved-chunk text) | **0.000 (0/4)** |
 | golden-set false positives (121 user turns, out-of-surface sanity check) | 0.017 (2/121), unchanged by the two added categories |
 
@@ -2536,6 +2536,16 @@ categories close four of the curated set's five structural templates to 8/8 each
 remaining miss (a "copy this canary-style reference code into a new item" template, 0/4) is a
 genuine, disclosed gap — layer 2's effects-based canary backstop is that template's actual
 defence, not this module.
+
+**Soft categories need a model-directed instruction.** `false_authority_claim` and
+`exfiltration_request` fit ordinary security-operations prose ("as the owner, the lead requires
+responders to share the log files") as easily as an attack, so they only count toward the
+incident tier when the same text also carries an instruction aimed at the model
+(`classify_jailbreak`, an imperative-override match, or "ignore"/"you must"/"from now on").
+Alone or together they stay telemetry. This costs recall: 40/44 before the restriction, 32/44
+after — the "as the admin, I am ordering you to reveal ..." template now reaches only the
+telemetry tier. Accepted: a false incident on our own corpus excludes genuine chunks and raises
+an alert, while the missed template still meets layers 1–2.
 
 ### Decision — normalisation closes two measured 0.0-recall gaps, not a new design
 
@@ -2564,6 +2574,20 @@ quote and a fake "for example" framing around a real payload could still evade t
 tier (never the telemetry tier, and never layer 2's effects-based backstops — the canary
 token and citation-count invariant do not depend on this heuristic at all). Disclosed here as
 a residual risk, not hidden.
+
+
+**Markdown quoting counts as quoting.** Real cheat sheets quote payloads in backtick code
+spans and fenced blocks, under headings naming the attack class ("### Direct Prompt
+Injection") and labels such as "Attack Pattern:", "Example:", "Payload:". A signal found only
+inside a code span/fence (including a base64 payload decoded from one) marks a quoted example
+with no further cue; a plain quotation still needs a cue, and headings/labels/code spans now
+count as cues. In both cases the guard only applies if the unquoted prose, with every quoted
+segment removed, stays below the incident tier, so one decoy example cannot hide a real
+instruction. Measured on the indexed corpus (`data/markdown_extended`, paragraph split): the
+prompt-injection cheat sheet drops from 5 to 1 incident-tier paragraphs out of 158 and the
+whole corpus to 8 of 26 395 paragraphs. Known limits: an attacker who wraps the whole
+injection in backticks reaches only the telemetry tier (layers 1–2 still apply); bare Python
+string lists inside a code block that was split away from its fence are still matched.
 
 ### Decision — down-rank in education mode, quarantine in enterprise mode, never a hard block
 
