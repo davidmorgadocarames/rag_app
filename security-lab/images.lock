@@ -21,3 +21,8 @@ dalfox hahwul/dalfox:latest
 sqlmap paoloo/sqlmap:latest
 juiceshop bkimminich/juice-shop:latest
 promptfoo promptfoo/promptfoo:latest
+wapiti cyberwatch/wapiti:latest
+nikto frapsoft/nikto:latest
+ffuf ghcr.io/ffuf/ffuf:latest
+schemathesis schemathesis/schemathesis:latest
+garak ghcr.io/leondz/garak:latest

@@ -101,6 +101,19 @@
 # (the Compose DNS name) -- the host port no longer exists, so 127.0.0.1 no longer resolves to
 # anything. An endpoint pointing at a REAL external S3-compatible service (NAS/cloud) is
 # unaffected.
+#
+# `backup-store`'s environment below used
+# to be `${VAR:?message}` for all four keys (admin included). Compose v2 interpolates the
+# WHOLE file -- every service's `environment:`/`${...}` -- before it even looks at which
+# service was asked for, so `docker compose run objlock-job ...` (push.sh/drill.sh, which only
+# ever export the WRITE pair) aborted on the missing ADMIN pair with "required variable ... is
+# missing a value", and `init_bucket.sh` (admin pair only) aborted the other way round on the
+# missing WRITE pair. Fixed by giving `backup-store` BARE env names (no `${...}` sigil at all,
+# so compose only forwards whatever the host happens to have -- never a parse-time failure for
+# a service nothing asked to run) and moving the "all four keys are required" check into the
+# service's OWN shell (`set -eu` already makes an unset `$$VAR` reference fail; `: "${VAR:?}"`
+# below makes the message explicit) -- it only runs when `backup-store` itself starts, which is
+# the one case that genuinely needs every key.
 name: secrag-backup
 
 services:
@@ -110,6 +123,10 @@ services:
     command:
       - |
         set -eu
+        : "$${BACKUP_OBJLOCK_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ACCESS_KEY_ID (write identity) before 'docker compose up backup-store'}"
+        : "$${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_SECRET_ACCESS_KEY (write identity) before 'docker compose up backup-store'}"
+        : "$${BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID (admin identity) before 'docker compose up backup-store'}"
+        : "$${BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY (admin identity) before 'docker compose up backup-store'}"
         mkdir -p /etc/seaweedfs
         cat > /etc/seaweedfs/s3_config.json <<CONF
         {"identities":[
@@ -120,11 +137,14 @@ services:
         chmod 600 /etc/seaweedfs/s3_config.json
         chown seaweed:seaweed /etc/seaweedfs/s3_config.json 2>/dev/null || true
         exec /entrypoint.sh server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=1024
+    # Bare names, no `${...:?}` -- see the header comment above. Compose
+    # only forwards each one from the HOST shell's own environment if set; it is the command
+    # script above, not compose's own file-wide interpolation, that now requires all four.
     environment:
-      - BACKUP_OBJLOCK_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ACCESS_KEY_ID (write identity) before 'docker compose up' -- see this file's header comment}
-      - BACKUP_OBJLOCK_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_SECRET_ACCESS_KEY (write identity) before 'docker compose up' -- see this file's header comment}
-      - BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
-      - BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
+      - BACKUP_OBJLOCK_ACCESS_KEY_ID
+      - BACKUP_OBJLOCK_SECRET_ACCESS_KEY
+      - BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID
+      - BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY
     networks:
       - backup-net
     # DEC-150: NO `ports:` here any more -- nothing on the host needs to reach backup-store

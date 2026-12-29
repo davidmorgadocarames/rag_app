@@ -25,6 +25,28 @@ def _master_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
 
 
+@pytest.fixture()
+def switchable_feature_id(monkeypatch: pytest.MonkeyPatch) -> str:
+    """No real launched feature is switchable today (see
+    ``test_rollout_never_switchable.py``) -- the mode-shape tests below (percentage range,
+    non-empty groups) need a target that CLEARS ``validate_rollout_target`` to reach their
+    own, later checks, so this patches one real entry's ``switchable`` flag, via
+    ``rag_app.rollout``'s own ``REGISTRY`` binding (its lazy lookup reads this at call
+    time)."""
+    import dataclasses
+
+    import rag_app.rollout as rollout_module
+    from rag_app.features import REGISTRY
+
+    feature_id = "stack-health-endpoint"
+    patched = tuple(
+        dataclasses.replace(entry, switchable=True) if entry.id == feature_id else entry
+        for entry in REGISTRY
+    )
+    monkeypatch.setattr(rollout_module, "REGISTRY", patched)
+    return feature_id
+
+
 def _make_admin(session: Session) -> uuid.UUID:
     user = User(email=f"{uuid.uuid4().hex}@example.test", password_hash="x", role="admin")
     session.add(user)
@@ -105,30 +127,88 @@ def test_set_switch_rollout_delegates_to_validate_rollout_target(db_engine: Engi
             )
 
 
-def test_set_switch_rollout_percentage_needs_an_in_range_integer(db_engine: Engine) -> None:
+def test_set_switch_rollout_percentage_needs_an_in_range_integer(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="percentage"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="percentage",
                 admin_user_id=admin_id,
             )
 
 
-def test_set_switch_rollout_groups_needs_a_non_empty_list(db_engine: Engine) -> None:
+def test_set_switch_rollout_groups_needs_a_non_empty_list(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="group list"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="groups",
                 admin_user_id=admin_id,
             )
+
+
+def test_set_switch_rollout_groups_rejects_an_unprefixed_name(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
+    """DA review: a bare, unnamespaced role/department string (e.g. ``"admin"``, the shape
+    the pre-fix code accepted) is now an "unknown group" -- the admin must say which
+    vocabulary (``role:``/``dept:``) they mean."""
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        with pytest.raises(store.SwitchValidationError, match="unknown group"):
+            store.set_switch(
+                session,
+                switch_id=store.rollout_id(switchable_feature_id),
+                category="rollout",
+                mode="groups",
+                admin_user_id=admin_id,
+                groups=["admin"],
+            )
+
+
+@pytest.mark.parametrize("department_code", ["accounting", "Accounting", " accounting", "SALES "])
+def test_set_switch_rollout_groups_accepts_a_real_department_code_namespaced(
+    db_engine: Engine, switchable_feature_id: str, department_code: str
+) -> None:
+    """A real, existing department code (any case/whitespace it was actually seeded with --
+    no normalisation happens anywhere, same as the pre-existing ``Department.code`` column
+    itself) is accepted VERBATIM as ``dept:<code>``. The actual role/department NAMESPACE
+    collision this exists to guard against (a department literally coded ``"admin"``) is
+    proven end to end, through the real read side, by
+    ``backend/tests/test_rollout_enforce.py::
+    test_fixture_router_groups_mode_a_department_named_admin_never_satisfies_the_admin_role``
+    -- not repeated here, since ``role:admin``/``role:user`` are themselves always valid
+    group names (they ARE real roles), so asserting their refusal for a same-named
+    department would be testing the wrong thing."""
+    from rag_app.db.models import Department
+
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        session.add(Department(code=department_code, name="department-code fixture"))
+        session.flush()
+
+        record = store.set_switch(
+            session,
+            switch_id=store.rollout_id(switchable_feature_id),
+            category="rollout",
+            mode="groups",
+            admin_user_id=admin_id,
+            groups=[f"dept:{department_code}"],
+        )
+        assert record.groups == (f"dept:{department_code}",)
+        # Never committed (same discipline as every other test here reading/writing
+        # against the session-scoped shared database) -- the `with Session(...)` block
+        # closing without a commit discards this test's Department row and switch write.
 
 
 # --- round trip, expiry, clear -----------------------------------------------------------
@@ -344,3 +424,38 @@ def test_is_model_retired(db_engine: Engine) -> None:
         )
         session.commit()
         assert store.is_model_retired(session, "gpt-4.1-mini") is True
+
+
+# --- per-test restore proof -------------------------------------------------------------
+#
+# ``conftest.py``'s own ``_switches_table_restored`` autouse fixture snapshots/restores the
+# whole table around every ``db`` test -- proven here directly, rather than only by inference
+# from every OTHER test in this file never bothering to clean up after itself: a test that
+# deliberately sets a switch and leaves it "on" (no cleanup) must not leak into ANY later
+# test, in this file or another, including one that runs alphabetically/definition-order
+# BEFORE it -- fails without the fixture.
+
+
+def test_zz_a_switch_deliberately_left_on_here_does_not_survive_this_test(
+    db_engine: Engine,
+) -> None:
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        store.set_switch(
+            session,
+            switch_id=store.accounts_freeze_creation_id(),
+            category="accounts",
+            mode="on",
+            admin_user_id=admin_id,
+        )
+        session.commit()
+        assert store.is_account_creation_frozen(session) is True
+    # Deliberately no cleanup: the restore fixture's teardown is what must undo this, not any
+    # code in this test.
+
+
+def test_zz_b_the_switch_left_on_above_reads_off_again(db_engine: Engine) -> None:
+    """Must run right after the test above (definition order, no `pytest-randomly` in this
+    repo -- `pyproject.toml`'s own ``[tool.pytest.ini_options]`` has no reordering plugin)."""
+    with Session(db_engine) as session:
+        assert store.is_account_creation_frozen(session) is False
