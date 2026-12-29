@@ -12,6 +12,10 @@ export interface MeFeature {
   id: string;
   name: string;
   rollout: RolloutState;
+  // Server-computed, PER CALLER -- the backend's own
+  // `rag_app.rollout.is_enabled_for` already resolved "percentage"/"groups" for THIS user;
+  // the frontend never re-implements that decision.
+  enabled_for_me: boolean;
 }
 
 export interface MeFeaturesResponse {
@@ -25,12 +29,10 @@ export function meFeatures(): Promise<MeFeaturesResponse> {
 /** Whether a UI element gated on `featureId` should render at all -- `false` for an id this
  * caller's `/me/features` response never listed (not launched, i.e. dormant/retired/unknown
  * -- "no public feature list" extends to "never even named" here) AND for a listed feature
- * whose own `rollout` is `"off"`. `"percentage"`/`"groups"` are reported as visible here
- * (THIS boundary is UI-only convenience, not the per-user rollout decision itself -- a
- * feature using `"percentage"`/`"groups"` needs its OWN, server-computed per-user answer,
- * not built in this block; see this block's ADR section). */
+ * this caller's own `enabled_for_me` is `false` (the server-computed, per-user
+ * rollout decision -- "percentage"/"groups" are resolved there, never guessed here). */
 export function isFeatureVisible(features: readonly MeFeature[], featureId: string): boolean {
   const feature = features.find((f) => f.id === featureId);
   if (!feature) return false;
-  return feature.rollout !== "off";
+  return feature.enabled_for_me;
 }

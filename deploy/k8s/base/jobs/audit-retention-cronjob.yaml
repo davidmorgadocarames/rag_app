@@ -16,6 +16,15 @@
 # class (daily, not hourly -- retention is a housekeeping sweep, not a user-facing SLA) at
 # 02:00, ahead of the CNPG ScheduledBackup's 03:00 (T16.1.4) so a backup always reflects the
 # already-retained state.
+#
+# Same `Forbid` + stuck-Active freeze risk the purge CronJob has (see that file's comment for
+# the confirmed live incident) -- bounded the same two ways even while `suspend: true`, so this
+# is already correct the moment a human unsuspends it: `jobTemplate.spec.activeDeadlineSeconds:
+# 1800` (30 min) leaves a real retention sweep (a DELETE over `audit_events`/`request_log`, no
+# heavier than the purge sweep) generous headroom while still finishing at least 30 min before
+# the 03:00 CNPG backup; `startingDeadlineSeconds: 600` (10 min, looser than purge's 5 min --
+# this is a daily, not hourly, schedule, so a missed slot costs far less) skips a slot the
+# controller missed by more than that instead of starting a very late run.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -30,11 +39,13 @@ spec:
   schedule: "0 2 * * *"
   suspend: true
   concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 0
+      activeDeadlineSeconds: 1800
       # T16.1.7 (kube-linter job-ttl-seconds-after-finished): a CronJob-owned Job's cleanup
       # is the CronJob's own successfulJobsHistoryLimit/failedJobsHistoryLimit above, never a
       # per-Job ttlSecondsAfterFinished (the two can disagree on which finished Jobs survive).

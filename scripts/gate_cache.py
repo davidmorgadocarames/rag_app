@@ -346,6 +346,34 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     "k8s-policies": [],
     "k8s-restart-check": [],
     "k8s-eval": [],
+    # step_sandbox-image() builds deploy/k8s/sandbox/image/Dockerfile (own throwaway image,
+    # never the gate stack) and smoke-tests it against 4 fixed fixtures -- every input that can
+    # change its outcome is a tracked file, so this step is a safe cache candidate with no
+    # external `tool_versions` needed (unlike restart-check's live DB): the Dockerfile pins
+    # both base images by digest and every pip/npm package it installs by exact version, so
+    # nothing it builds can drift without a tracked-file change.
+    #   - "deploy/k8s/sandbox/image/**": the Dockerfile itself, smoke_test.sh (the test and the
+    #     step wrap the identical script -- a change to the test's own assertions must also
+    #     bust the cache), the Semgrep rule pack and the ESLint flat config all baked into the
+    #     image.
+    #   - "deploy/k8s/sandbox/deployment.yaml": smoke_test.sh reads the REAL runtime shape
+    #     (uid/gid, tmpfs mounts, port) from this manifest at call time -- a shape change here
+    #     changes what the smoke test boots with even if the image itself is unchanged.
+    #   - "backend/src/rag_app/codefix/**" + "backend/src/rag_app/__init__.py": the only two
+    #     backend source paths the Dockerfile's `COPY` lines bake into the image (see the
+    #     Dockerfile's own comment on why it copies only these, never the rest of
+    #     backend/src -- torch/sentence-transformers would otherwise come along via
+    #     rag_app.config at import time).
+    #   - "backend/eval/code_golden_set.json": smoke_test.sh's SQLi/XSS/clean fixtures are read
+    #     straight from this file (never a hand-copied second value) -- a golden-set edit can
+    #     change what the step actually exercises.
+    "sandbox-image": [
+        "deploy/k8s/sandbox/image/**",
+        "deploy/k8s/sandbox/deployment.yaml",
+        "backend/src/rag_app/codefix/**",
+        "backend/src/rag_app/__init__.py",
+        "backend/eval/code_golden_set.json",
+    ],
     # step_docker-prod() builds the production images and boots them with the real
     # docker-compose.yml/compose.prod.yml (TLS included -- same "own compose files, not the
     # gate stack" shape as restart-check above), then runs the blue/green switch and prod-boot

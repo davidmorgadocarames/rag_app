@@ -139,16 +139,92 @@ block added the two missing call sites:
   retiring a model reported `enforced: true` though nothing reads either switch outside
   tests. `enforced` is now tested per category (`test_switches_api.py`'s parametrized
   `test_admin_switches_set_reports_whether_the_switch_is_actually_enforced`): chat, general,
-  accounts, e-mail and rollout read `true`; agent_tools and models read `false`.
+  accounts and e-mail read `true`; agent_tools reads `false`. Rollout's own `enforced` is
+  no longer a flat per-category answer — see "Rollout enforcement" below: it depends on the
+  TARGET feature's `switchable` flag, and `models:` was moved off this list entirely
+  (`is_model_retired` is read for real now).
+
+## Rollout enforcement (2026-12-24)
+
+A follow-up review found the gap this section closes: `validate_rollout_target`
+and `rollout_eligible_feature_ids` accepted/offered **every** launched, non-`dev_only`
+feature id — including `identity-mfa`, `privacy-asynchronous-erasure`, `admin-api` — so an
+admin could flip MFA, erasure or the admin API itself off through a rollout row, and nothing
+in the request path actually read that row at all (rollout was fully WRITTEN but never
+ENFORCED).
+
+- **Never-switchable by construction.** `FeatureEntry.switchable: bool = False` (fail
+  closed) — `validate_rollout_target` now refuses a row for any id that is not `switchable`,
+  with its own `RolloutNotSwitchableError` (mapped to **422**, distinct from the 400 a
+  dormant/dev-only/unknown id still gets); `rollout_eligible_feature_ids` only ever lists a
+  `switchable` id. A pinned contract test (`test_rollout_never_switchable.py`) fails the
+  build the moment an id starting with `identity-`/`privacy-`/`abuse-`/`browser-`/`stack-`/
+  `admin-`/`auth-`/`azure-`/`quality-`, or one of a small explicitly pinned set
+  (`rag-abstention`, `rag-generation-groundedness`, `assistant-conversational-core`,
+  `inactive-accounts`, `data-export`), ever sets `switchable=True`. **No real, launched
+  feature is switchable as of this commit** — every optional product feature today
+  (streaming v2, the docgen bucket, the model picker) still ships dormant; the mechanism is
+  proven with an injected fixture router (`test_rollout_enforce.py`) and a parametrised test
+  over every real `switchable` entry that auto-covers the day one actually launches.
+- **Read side ignores a stale row on a non-switchable id, independently of the write-side
+  refusal** (`rag_app.rollout.is_enabled_for`): a legacy `off` row written before this
+  block, or a direct DB edit, can never disable a control — the function returns `True`
+  unconditionally for any non-`switchable` id, with no DB/cache read at all on that path.
+  For a `switchable` id: `"on"`/`"off"` apply directly; `"percentage"` buckets
+  deterministically on `sha256(f"{feature_id}:{user_id}") % 100 < pct` (stable per user, no
+  per-user row stored); `"groups"` checks the caller's own role plus department codes
+  against the row's `groups` list (validated against real role names/department codes at
+  WRITE time, `rag_app.switches.store._valid_group_codes`).
+- **Backend route enforcement.** `rag_app.api.registry.RouterRegistration.
+  rollout_feature_id` binds a router to a REGISTRY id; `create_app`'s mount loop attaches
+  `Depends(rag_app.rollout.require_rollout(id))` for every router that names one — a 404
+  (the SAME body a dormant route's absence already produces, never a 403, no existence
+  leak) the moment the caller is not enabled. `register_router` raises immediately if
+  `rollout_feature_id` is combined with `security_control=True` — a security control can
+  never carry a rollout binding, by construction. **Job steps are not rollout-gated today**
+  (only routers are) — `test_no_purger_job_step_is_registered_under_a_switchable_feature_id`
+  fails loud the moment a future block registers one under a `switchable` id without adding
+  the equivalent gating there too.
+- **Process-wide cache, TTL ≤ 5 s, refreshed on write.** `rag_app.rollout`'s own per-feature
+  cache (`refresh_rollout_cache`) is refreshed by the admin write/clear route with the SAME
+  already-committed session (same "refresh-on-write" precedent the request-path IP-block
+  cache in `rag_app.api.deps` already set) — a DIFFERENT replica that missed the write
+  still re-fetches within `ROLLOUT_CACHE_TTL_SECONDS` (5 s) of its own next read; no
+  per-request DB round trip.
+- **`/me/features` + frontend hiding.** `MeFeatureOut.enabled_for_me` is the per-caller
+  answer (`is_enabled_for`, server-computed — "percentage"/"groups" are NEVER re-derived
+  client-side); `frontend/lib/features.ts::isFeatureVisible` reads it directly.
+  `components/FeatureGate.tsx` renders the SAME not-found content the real 404 page does
+  (never a different "this feature is off" message, which would itself leak existence) and
+  wraps `app/chat/stream-v2/page.tsx` — dormant today, so it is hidden in the prod shape too.
+- **The assistant stops advertising.** `assistant.identity._feature_is_active` additionally
+  requires, for a `switchable` entry only, a cached rollout mode of exactly `"on"` (everyone)
+  — read from the SAME process-wide cache (`rollout.cached_rollout_mode`), since the fast,
+  zero-LLM-call reply path threads no DB session through. `"percentage"`/`"groups"` are
+  never advertised (the assistant would otherwise over-claim to the fraction of callers it
+  is not enabled for). A non-switchable control (e.g. erasure) is unaffected — it stays
+  gated by `status`/`stage` alone, exactly as before this block.
+- **Panel label truth.** `admin_switches._is_enforced` now reports a `rollout:` row as
+  enforced **only** when its own target id is `switchable`; a non-switchable id reads
+  `enforced: false` and the panel labels it "Ignored — security control"
+  (`frontend/lib/adminSwitches.ts::enforcedLabel`), never "Not yet enforced" (that label
+  stays for a genuinely not-yet-wired category, today only `agent_tools:`).
+  `NOT_YET_ENFORCED_PREFIXES` also drops `"models:"` here: `is_model_retired` is now read
+  for real by the model catalogue — the prefix had quietly gone stale.
+- **Self-reported boundary.** `rag_app.purger` job steps and the BFF layer are not
+  rollout-gated — only backend API routers are. A future feature whose ONLY surface is a
+  background job (or a BFF-only concern) needs its own equivalent gate; the loud test above
+  is this block's own guard against that being forgotten silently.
 
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
-- **Agent tools and Models have no real target to gate yet.** No MCP/agent tool exists
-  before Phase 17, and no model catalogue exists before `15-model-be` — both FUTURE blocks
-  are expected to call `rag_app.switches.tools.register_switchable_tool`/
-  `rag_app.switches.store.is_tool_switched_off`/`is_model_retired` once they exist; proven
-  extensible today only with a synthetic/fake id in tests, by construction (there is nothing
-  real to register against yet). `enforced: false` for both (see above).
+- **Agent tools has no real target to gate yet.** No MCP/agent tool exists before Phase 17
+  — that FUTURE block is expected to call
+  `rag_app.switches.tools.register_switchable_tool`/`rag_app.switches.store.
+  is_tool_switched_off` once one exists; proven extensible today only with a synthetic/fake
+  id in tests, by construction (there is nothing real to register against yet). `enforced:
+  false` (see above). Models (`is_model_retired`) is now read for real by the model
+  catalogue — removed from this list.
 - **No periodic cleanup of long-expired switch rows.** The read-time expiry check (above)
   is correct on its own, but an admin who sets many time-boxed switches over a long project
   lifetime will see the table grow with rows that are already inert — a nightly purge-Job
