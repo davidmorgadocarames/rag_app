@@ -833,9 +833,9 @@ def _injection_detector_telemetry() -> list[AdminAlertOut]:
             code="injection_detector_signal",
             severity="amber",
             message=(
-                f"{count} injection-detector signal(s) recorded since this process started"
-                " (soft signal, never a block -- see the audit log above for calibrated"
-                " incidents)."
+                f"{count} planted-instruction detector signal(s) recorded since this"
+                " process started (soft signal, never a block -- see the audit log above"
+                " for calibrated incidents)."
             ),
             feature_ids=["admin-api"],
         )

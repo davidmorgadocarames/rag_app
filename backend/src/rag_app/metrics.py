@@ -543,8 +543,8 @@ INJECTION_SIGNAL_TOTAL = Counter(
 # dashboard's telemetry box can report a per-surface breakdown without a second mechanism.
 INJECTION_INCIDENT_TOTAL = Counter(
     "secrag_injection_incident_total",
-    "High-confidence (>= 2 independent categories) injection-detector hits, labelled by"
-    " surface (chunk/tool_result/code_snippet) -- never the scored text.",
+    "High-confidence (>= 2 independent categories) planted-instruction detector hits,"
+    " labelled by surface (chunk/tool_result/code_snippet) -- never the scored text.",
     ["surface"],
     registry=REGISTRY,
 )
