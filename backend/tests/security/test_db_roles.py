@@ -123,7 +123,7 @@ def test_secrag_app_can_update_only_the_target_column_on_audit_events(
 
 
 def test_secrag_app_cannot_delete_audit_event_dedup(secrag_app_url: URL) -> None:
-    """T15.24.5 (migration 0026, renumbered from 0024): ``secrag_app`` can insert/update its
+    """T15.24.5 (migration 0027, renumbered from 0024, then 0026): ``secrag_app`` can insert/update its
     own dedup rows (the atomic upsert, see ``rag_app.audit.record_deduped_event``) but never
     DELETE one -- only ``secrag_retention``'s age-based sweep does."""
     engine = create_engine(secrag_app_url, future=True)
