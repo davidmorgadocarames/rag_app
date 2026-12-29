@@ -64,8 +64,10 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `hashlib.sha256` | `guardrails.py:293` | Guardrail-content hash | no |
 | `hashlib.sha256` | `security.py:47` | `hash_token`: stores a hash of verification/reset/session tokens, never the raw token | no (one-way; the token itself is the secret) |
 | `hashlib.sha256` | `security_signoff.py:65` | Sign-off source digest (audit trail, not a secret) | no |
+| `hashlib.sha256` | `rollout.py:249` | Deterministic per-user rollout-percentage bucketing (`sha256(f"{feature_id}:{user_id}") % 100`) — never a secret, never reversed to anything sensitive | no |
 | `hashlib.sha256` | `eval/validate_groundedness.py:141,142` | Provenance fingerprint for a judge-validation report (verifier prompt text, labels-file bytes) — proves which prompt/labels build a report was produced against, not a secret | no |
 | `hashlib.sha256` | `sso/oidc.py:47` | PKCE `code_challenge` (RFC 7636 S256): a one-way transform of the random verifier below, sent to the IdP on `/auth/sso/login` | no — the verifier itself, never sent until the token exchange, is the secret |
+| `hashlib.sha256` | `models_catalog/exam_gate.py:107` | Candidate-exam results-directory name (`_candidate_results_dir`): 12 hex chars of the raw model id's own hash, appended to the sanitised slug so two ids never collide on one directory — a non-security cache/directory-naming key, not a secret and never reversed | no |
 
 ## 6. CSPRNG token generation (`secrets` module)
 

@@ -14,7 +14,7 @@
     "weak_crypto",
     "xss"
   ],
-  "note": "'javascript' covers both JS and TS (the 'dialect' field on each javascript item is 'js' or 'ts'); python items have dialect null. See status/blocks/20-A.md for the provenance decision (all items original, MIT licence).",
+  "note": "'javascript' covers both JS and TS (the 'dialect' field on each javascript item is 'js' or 'ts'); python items have dialect null. All items are original content, MIT licence.",
   "items": [
     {
       "id": "sqli-py-01",
