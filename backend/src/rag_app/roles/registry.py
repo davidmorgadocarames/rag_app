@@ -1,11 +1,11 @@
-"""The `role_heartbeats` table (0028, T16.8.1a): each running role instance periodically
+"""The `role_heartbeats` table (migration 0028): each running role instance periodically
 records `{role, version, model(s), declared hardware}` here -- see migration 0028's own
 docstring for the full design rationale (one row per process, staleness decided only by
 `last_seen_at`).
 
-Feeds the admin panel (T16.8.7) and the topology map (T16.8.10), both dormant until
-launched (X13) -- this module itself has no HTTP route and no dormant/launched state of
-its own, it is a plain data-access helper called by whatever process starts a role.
+Feeds later, still-dormant admin/observability features -- this module itself has no HTTP
+route and no dormant/launched state of its own, it is a plain data-access helper called by
+whatever process starts a role.
 """
 
 from __future__ import annotations

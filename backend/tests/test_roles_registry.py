@@ -1,5 +1,5 @@
-"""The `role_heartbeats` table (0028, T16.8.1a, block 16b-roles-be): upsert + staleness
-filtering against a real Postgres database."""
+"""The `role_heartbeats` table (migration 0028): upsert + staleness filtering against a
+real Postgres database."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
-"""Pure unit tests for ``rag_app.settings.roles`` (T16.8.1a, block 16b-roles-be). No
-database, no process -- every case fails on the OLD code (the module did not exist)."""
+"""Pure unit tests for ``rag_app.settings.roles``. No database, no process -- every case
+fails on the OLD code (the module did not exist)."""
 
 from __future__ import annotations
 

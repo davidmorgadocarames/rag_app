@@ -1,29 +1,28 @@
-"""role_registry: role-instance heartbeat table (T16.8.1a, block 16b-roles-be)
+"""role_registry: role-instance heartbeat table
 
 Revision ID: 0028_role_registry
 Revises: 0027_jobs
 Create Date: 2026-12-29
 
-Written against `next`'s head at the time this block started (0027_jobs); the merge
-script renumbers this file at merge time (DEC-075) -- never done by hand ahead of that.
+Written against the current head at the time this was authored (0027_jobs); a later
+merge may renumber this file onto a new head -- never done by hand ahead of that.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
 previous image never reads or writes it.
 
-**Why (T16.8.1a).** Each role instance (`ROLE=api|worker|all`, `rag_app.settings.roles`)
+**Why.** Each role instance (`ROLE=api|worker|all`, `rag_app.settings.roles`)
 periodically heartbeats `{role, version, model(s), declared hardware}` to this small
-registry table, read later by the admin panel (T16.8.7, dormant until launched) and the
-topology map (T16.8.10). One row per running PROCESS (`instance_id`, generated once at
-process startup, never reused across a restart) rather than per logical role, so a `worker`
-scaled to N replicas shows N live rows -- staleness is decided purely by `last_seen_at`
-(same "the row's own timestamp decides staleness, nothing external" shape 17-D1's own
-job leases already use), never by any external signal. A row that stops being heartbeated
-(the process died or was scaled down) is simply stale and filtered out by the reader's own
-`stale_after` cutoff -- this migration does not prune rows; a stale row is informational
-garbage, not a security or correctness problem, so no periodic-purge job is required for
-T16.8.1a's own done-when (a follow-up for 16b-admin-hw/16b-topo, if the table ever grows
-large enough to matter in practice, which a one-row-per-process table running on a handful
-of instances will not).
+registry table, read later by still-dormant admin/observability features. One row per
+running PROCESS (`instance_id`, generated once at process startup, never reused across a
+restart) rather than per logical role, so a `worker` scaled to N replicas shows N live
+rows -- staleness is decided purely by `last_seen_at` (the same "the row's own timestamp
+decides staleness, nothing external" shape the existing job queue's own lease already
+uses), never by any external signal. A row that stops being heartbeated (the process died
+or was scaled down) is simply stale and filtered out by the reader's own `stale_after`
+cutoff -- this migration does not prune rows; a stale row is informational garbage, not a
+security or correctness problem, so no periodic-purge job is required here (a follow-up if
+the table ever grows large enough to matter in practice, which a one-row-per-process table
+running on a handful of instances will not).
 
 Not user-linked (no `user_id`/FK to `users`): operational metadata about a server process,
 never a single user's data -- no X3 purge step, no per-user encryption.

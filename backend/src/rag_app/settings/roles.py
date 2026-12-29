@@ -1,4 +1,4 @@
-"""Role capability setting (T16.8.1a, block 16b-roles-be): ``ROLE=api|worker|all``.
+"""Role capability setting: ``ROLE=api|worker|all``.
 
 One image runs in one of three capability modes, chosen by a plain environment variable
 (``ROLE``), never by an "am I on Azure/k8s/Docker" branch -- the SAME code path handles
@@ -9,8 +9,8 @@ never a behaviour change for an existing install.
 
 ``api`` mounts the HTTP app only (no ``rag_app.jobs.worker.run_worker_loop`` call -- chat
 generation and other job kinds are only ever claimed by a ``worker``/``all`` instance).
-``worker`` runs only the job loop, no HTTP app -- used for the dedicated worker process/
-Deployment (16b-roles-k8s).
+``worker`` runs only the job loop, no HTTP app -- used for a dedicated worker process/
+deployment.
 """
 
 from __future__ import annotations
