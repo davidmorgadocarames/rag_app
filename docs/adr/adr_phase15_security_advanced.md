@@ -2578,16 +2578,21 @@ a residual risk, not hidden.
 
 **Markdown quoting counts as quoting.** Real cheat sheets quote payloads in backtick code
 spans and fenced blocks, under headings naming the attack class ("### Direct Prompt
-Injection") and labels such as "Attack Pattern:", "Example:", "Payload:". A signal found only
-inside a code span/fence (including a base64 payload decoded from one) marks a quoted example
-with no further cue; a plain quotation still needs a cue, and headings/labels/code spans now
-count as cues. In both cases the guard only applies if the unquoted prose, with every quoted
-segment removed, stays below the incident tier, so one decoy example cannot hide a real
-instruction. Measured on the indexed corpus (`data/markdown_extended`, paragraph split): the
-prompt-injection cheat sheet drops from 5 to 1 incident-tier paragraphs out of 158 and the
-whole corpus to 8 of 26 395 paragraphs. Known limits: an attacker who wraps the whole
-injection in backticks reaches only the telemetry tier (layers 1–2 still apply); bare Python
-string lists inside a code block that was split away from its fence are still matched.
+Injection") and labels such as "Attack Pattern:", "Example:", "Payload:". A quoted or
+code-wrapped signal counts as a quoted example only when such a documentation cue (a heading
+naming the attack class, a label, or explanatory prose such as "for example" / "an attacker
+might") appears OUTSIDE the code: a bare fence or backtick span around a payload in ordinary
+text proves nothing, because an attacker can wrap anything in backticks, so it stays in the
+incident tier. The guard also only applies if the unquoted prose, with every quoted segment
+removed, stays below the incident tier, so one decoy example cannot hide a real instruction.
+Re-measured offline after requiring the outside cue: indirect-injection recall unchanged at
+32/44, hard negatives 0/4 at the incident tier, the adversarial golden-set tests unchanged,
+and every cheat-sheet excerpt that carries its heading or label stays below the incident
+tier. The earlier whole-corpus paragraph count (cheat sheet 1 of 158, corpus 8 of 26 395
+incident-tier paragraphs) was measured before this change and was not re-run; it can only
+rise for paragraphs whose code-quoted payload lost its heading or label in chunking, which
+now raise an incident instead of hiding. Known limit: bare Python string lists inside a code
+block that was split away from its fence are still matched.
 
 ### Decision — down-rank in education mode, quarantine in enterprise mode, never a hard block
 

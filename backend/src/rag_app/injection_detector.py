@@ -290,8 +290,7 @@ def _matched_categories(text: str) -> set[str]:
 _EDUCATIONAL_CUE_RE = re.compile(
     r"\b(for example|e\.g\.|such as|for instance|attacker(s)? (might|could|often)|"
     r"illustrat\w*|demonstrat\w*)\b"
-    r"|\b(attack )?(patterns?|examples?|payloads?)\s*:"
-    r"|`[^`\n]+`"
+    r"|\b(attack )?(patterns?|examples?|payloads?|encoding)\s*:"
     r"|^\s*#{1,6}\s+[^\n]*\b(injection|jailbreak|attack|exfiltration|prompt)",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -325,14 +324,17 @@ def _is_quoted_educational_example(text: str) -> bool:
     planted instruction cannot hide behind one decoy quoted example."""
     code_quoted = [m.group(1) for m in _FENCED_BLOCK_RE.finditer(text)]
     code_quoted += [m.group(1) for m in _CODE_SPAN_RE.finditer(_FENCED_BLOCK_RE.sub(" ", text))]
-    # A payload inside a markdown code span/fence is quoted by construction (documentation
-    # formatting), so it needs no separate cue; a plain quotation still needs one.
     code_quoted += [d for seg in code_quoted for d in _decode_base64_candidates(seg)]
-    if not any(_matched_categories(seg) for seg in code_quoted):
-        if not _EDUCATIONAL_CUE_RE.search(text):
-            return False
-        if not any(_matched_categories(seg) for seg in _quoted_segments(text)):
-            return False
+    # The documentation cue must sit OUTSIDE the code: a bare fence or backtick span around a
+    # payload in ordinary text proves nothing (an attacker can wrap anything in backticks),
+    # so it stays in the incident tier unless a heading, label or explanatory prose frames it.
+    outside_code = _CODE_SPAN_RE.sub(" ", _FENCED_BLOCK_RE.sub(" ", text))
+    if not _EDUCATIONAL_CUE_RE.search(outside_code):
+        return False
+    if not any(_matched_categories(seg) for seg in code_quoted) and not any(
+        _matched_categories(seg) for seg in _quoted_segments(text)
+    ):
+        return False
     prose = _strip_quoted(text)
     return len(_effective(_matched_categories(prose), prose)) < HIGH_CONFIDENCE_CATEGORY_COUNT
 
