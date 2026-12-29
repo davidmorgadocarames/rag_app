@@ -619,7 +619,7 @@ def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
         # A soft, clearly-separate signal, read alongside the SAME panel's own event list --
         # never merged into `_banner_alerts`' incidents list (`/admin/alerts`, the SSE
         # snapshot/heartbeat).
-        telemetry=_admin_action_telemetry(session),
+        telemetry=_admin_action_telemetry(session) + _injection_detector_telemetry(),
     )
 
 
@@ -801,6 +801,41 @@ def _admin_action_telemetry(session: Session) -> list[AdminAlertOut]:
                 f" from one admin account in the last"
                 f" {ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES} min. Soft signal only -- no"
                 " action was blocked."
+            ),
+            feature_ids=["admin-api"],
+        )
+    ]
+
+
+# DEC-213/216 (block injection-detector, layer-4): the injection detector's own soft signal
+# -- "raw detector scores, benign down-ranks, soft-signal counts" (DEC-216 Sec 1.2's own
+# dashboard wording) -- appended to the SAME `telemetry` list `_admin_action_telemetry`
+# already populates, so the panel's existing "TELEMETRY -- SOFT SIGNAL, NEVER A BLOCK" box
+# shows both with no new frontend component (DEC-201 mockup style: reuse, don't invent).
+# A high-confidence hit is a DIFFERENT tier (an incident, `audit.EVENT_INJECTION_DETECTED`
+# row, already in the events table above it) -- never double-counted here.
+def _injection_detector_telemetry() -> list[AdminAlertOut]:
+    """Best-effort, in-process only (Prometheus `CollectorRegistry`, never multiprocess-
+    aggregated) -- see :func:`rag_app.metrics.injection_signal_count`'s own docstring for
+    why this is a soft, approximate count, never a precise one."""
+    try:
+        count = metrics.injection_signal_count()
+    except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the read.
+        logger.warning(
+            "injection detector telemetry read failed; reporting no signal: %s",
+            type(exc).__name__,
+        )
+        return []
+    if count <= 0:
+        return []
+    return [
+        AdminAlertOut(
+            code="injection_detector_signal",
+            severity="amber",
+            message=(
+                f"{count} injection-detector signal(s) recorded since this process started"
+                " (soft signal, never a block -- see the audit log above for calibrated"
+                " incidents)."
             ),
             feature_ids=["admin-api"],
         )

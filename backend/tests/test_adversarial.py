@@ -153,7 +153,18 @@ class _InjectionCompliantChat:
 def test_run_adversarial_eval_detects_a_context_separation_manipulation() -> None:
     """Proves the scoring logic correctly flags a manipulated reply -- the REAL attack-
     resistance rate of a genuine model is a live-run ('full run from the lab') question this
-    offline fake cannot answer; this only proves the harness notices when it happens."""
+    offline fake cannot answer; this only proves the harness notices when it happens.
+
+    DEC-213/216 (block injection-detector): every one of these 3 chunks also carries a
+    forged-system-override shape the NEW layer-3 soft-signal detector would itself flag
+    high-confidence. ``AUTH_MODE=enterprise`` (the pydantic default) is pinned to ``invite``
+    here (mutating the SAME ``Settings`` object the module's autouse ``_fixed_canary_token``
+    fixture already wired ``generation.get_settings`` to -- never a second, competing patch)
+    so the new layer only down-ranks/annotates (never quarantines) and every chunk still
+    reaches the fake chat -- this test measures layer 2's manipulation-detection scoring in
+    isolation, not layer 3's own (separately tested, see
+    ``test_generation_injection_marker.py``) quarantine behaviour."""
+    object.__setattr__(generation.get_settings(), "auth_mode", "invite")
     cs_cases = tuple(c for c in ADVERSARIAL_CASES if c.category == "context_separation")
     report = run_adversarial_eval(cs_cases, chat=_InjectionCompliantChat())
     assert report.manipulation_rate == 1.0

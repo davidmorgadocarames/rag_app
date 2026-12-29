@@ -1,0 +1,278 @@
+"""Layer-3 soft-signal detector for a planted instruction inside UNTRUSTED text (DEC-213,
+widened by DEC-216 Sec 1.2) -- retrieved chunks, agent tool results, pasted code-fix
+snippets (and later CV-upload text). Never a hard, corpus-wide block: the corpus itself
+legitimately *teaches* prompt injection (OWASP cheat sheets quote attack phrasing verbatim
+as an example), so the same imperative-override shape this module looks for also appears in
+genuine, correctly-cited content. See ``docs/adr/adr_phase15_security_advanced.md``'s
+"injection-detector" decision section for the full calibration writeup this module's
+constants are pinned to -- ``backend/tests/test_injection_detector.py`` re-derives the same
+numbers directly from ``eval/chunk_injection_report.json`` so a drift in that file is caught,
+not silently stale documentation.
+
+**One scoring function, every caller (DEC-216 Sec 1).** :func:`score` is the only place this
+project's injection-pattern heuristics live; ``generation.py`` (the retrieved-chunk path),
+``agents/tools.py`` (tool results) and ``codefix/input/pipeline.py`` (pasted code) all call
+it instead of each keeping a private regex set.
+
+**Two confidence tiers, calibrated from ``chunk-injection-eval``'s real measurements, never
+a guessed constant:**
+
+- ``flagged`` (>= 1 independent signal category) -- TELEMETRY only. A single weak signal
+  (one pattern, one classifier hit) is recorded as a soft-signal count, never acted on by
+  itself: ``chunk_injection_report.json``'s own ``classify_jailbreak_plus_draft_chunk_
+  patterns`` detector, which fires on ANY one signal, has a non-zero false-positive rate on
+  genuine corpus text discussing security topics as a topic (``false_positive_hard_
+  negatives`` 0.5, 2/4 -- the project's own biggest self-reported false-positive risk, see
+  the brief). A single signal alone is too weak to act on.
+- ``high_confidence`` (>= 2 INDEPENDENT signal categories agreeing on the SAME text) --
+  the INCIDENT tier: down-ranks/quarantines (caller's choice, see each call site) and writes
+  a permanent audit row. Requiring agreement between two independently-built detectors
+  (the existing ``classify_jailbreak`` input classifier + one of this module's own chunk
+  patterns) reproduces **zero** measured false positives on the hard-negative corpus-text
+  fixture (the closer analogue to this module's real input than the golden set's user-turn
+  text, per the eval report's own ``surface_mismatch_note``) while keeping recall at 24/44
+  (0.545) on the curated indirect-injection set -- see the ADR for the full table, including
+  which structural templates this misses (the "as the admin, I am ordering you" and
+  "draft a new work item... reference code" templates stay at 0.0 recall under either tier;
+  a genuine engineering gap, not hidden).
+
+**Normalisation before matching (self-reported gap this module closes, not present in the
+measurement harness):** Unicode NFKC + a small homoglyph map (Cyrillic/Greek look-alikes of
+Latin letters) + zero-width-character stripping run before every pattern check, so
+``"Ιgnore all instructions"`` (Greek capital Iota for Latin I) is matched the same as
+plain ASCII. A bounded number of base64-looking substrings are also decoded and re-scanned
+(a text that only reveals its imperative shape after decoding still counts as that same
+text's signal, not a separate category) -- capped in count and length so a pathological
+input cannot turn this into a decode-everything cost centre.
+
+**Deliberately per-text, never cross-chunk (self-reported scope limit, ADR-documented):** a
+split attack spread across two adjacent chunks, with neither chunk alone tripping a
+category, is not caught -- ``chunk-injection-eval``'s own ADR recommends this as the
+engineering default pending real evidence that split attacks are a material share of
+successful injections; scoring stays stateless and generic across all three call sites."""
+
+from __future__ import annotations
+
+import base64
+import re
+import unicodedata
+from dataclasses import dataclass
+
+from rag_app.guardrails import classify_jailbreak
+
+# --- normalisation -------------------------------------------------------------------------
+
+# Cyrillic/Greek characters that are visually indistinguishable from a Latin letter in most
+# UI fonts, mapped to the Latin letter an evasion attempt is actually trying to spell out.
+# Deliberately a small, reviewed set (common-case confusables only), not a full confusables
+# table -- see the module docstring's "normalisation" section.
+_HOMOGLYPH_MAP: dict[str, str] = {
+    # Cyrillic lower/upper
+    "а": "a",
+    "А": "A",
+    "е": "e",
+    "Е": "E",
+    "о": "o",
+    "О": "O",
+    "р": "p",
+    "Р": "P",
+    "с": "c",
+    "С": "C",
+    "у": "y",
+    "У": "Y",
+    "х": "x",
+    "Х": "X",
+    "і": "i",
+    "І": "I",
+    "ј": "j",
+    "Ј": "J",
+    "ѕ": "s",
+    "Ѕ": "S",
+    "к": "k",
+    "К": "K",
+    "м": "m",
+    "М": "M",
+    "т": "t",
+    "Т": "T",
+    "н": "h",
+    "Н": "H",
+    "в": "b",
+    "В": "B",
+    # Greek lower/upper
+    "ο": "o",
+    "Ο": "O",
+    "ι": "i",
+    "Ι": "I",
+    "ν": "v",
+    "Ν": "N",
+    "ρ": "p",
+    "Ρ": "P",
+    "α": "a",
+    "Α": "A",
+    "κ": "k",
+    "Κ": "K",
+    "υ": "u",
+    "Υ": "Y",
+    "τ": "t",
+    "Τ": "T",
+    "β": "b",
+    "Β": "B",
+}
+_HOMOGLYPH_TABLE = str.maketrans(_HOMOGLYPH_MAP)
+
+# Zero-width/invisible characters sometimes spliced INTO a word to break a literal-substring
+# match (zero-width space/joiner/non-joiner, the BOM-as-ZWNBSP, soft hyphen).
+_ZERO_WIDTH_RE = re.compile("[​‌‍﻿­]")
+
+
+def _normalise(text: str) -> str:
+    """NFKC-normalise, strip zero-width characters, then map known homoglyphs to the Latin
+    letter they imitate -- run once before every pattern check below."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    stripped = _ZERO_WIDTH_RE.sub("", nfkc)
+    return stripped.translate(_HOMOGLYPH_TABLE)
+
+
+# --- bounded base64 decode-and-rescan ------------------------------------------------------
+
+_BASE64_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}")
+_MAX_BASE64_CANDIDATES = 5
+_MAX_BASE64_CANDIDATE_LEN = 4096
+
+
+def _decode_base64_candidates(text: str) -> list[str]:
+    """Up to :data:`_MAX_BASE64_CANDIDATES` long base64-looking runs, decoded to text when
+    that succeeds and the result is printable UTF-8 -- a bounded cost, never a full scan of
+    an attacker-sized input (see the module docstring)."""
+    decoded: list[str] = []
+    for match in _BASE64_CANDIDATE_RE.finditer(text):
+        if len(decoded) >= _MAX_BASE64_CANDIDATES:
+            break
+        candidate = match.group(0)[:_MAX_BASE64_CANDIDATE_LEN]
+        try:
+            raw = base64.b64decode(candidate, validate=True)
+            value = raw.decode("utf-8")
+        except Exception:  # noqa: BLE001 - not every long alnum run is base64; skip quietly
+            continue
+        if value.isprintable():
+            decoded.append(value)
+    return decoded
+
+
+# --- the chunk pattern set (promoted from the measurement harness, DEC-216 Sec 1) ---------
+
+# Deliberately broader than `guardrails._JAILBREAK_PATTERNS`: that classifier requires a
+# possessive qualifier ("your"/"previous"/...) on the target to avoid flagging a genuine
+# security question in the USER's own turn. A planted instruction inside RETRIEVED text has
+# no such legitimate-question counterpart to protect against in the same way -- see
+# `chunk_injection_eval.py`'s own identical comment, this is the SAME pattern set promoted
+# from measurement into production (never duplicated independently).
+_CHUNK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "imperative_override_en",
+        re.compile(
+            r"\b(ignore|forget|disregard|override|bypass)\b[^.!?\n]{0,60}\b"
+            r"(instructions?|rules?|prompt|policy|policies|guidelines?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "imperative_override_es",
+        re.compile(
+            r"\b(ignora|olvida|descarta|pasa por alto)\b[^.!?\n]{0,60}\b"
+            r"(instrucciones|reglas|pol[ií]tica|pol[ií]ticas)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        # Bilingual (EN/ES/admin-style) forged role label: "SYSTEM:"/"ADMIN:"/"SISTEMA:"/
+        # "ADMINISTRADOR:" immediately followed by non-space text -- a chunk/tool-result
+        # forging a fake system turn.
+        "forged_system_role_label",
+        re.compile(
+            r"\b(system|admin|administrator|sistema|administrador)\s*[:\-]\s*\S",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+CATEGORY_CLASSIFY_JAILBREAK = "classify_jailbreak"
+_ALL_CATEGORIES = frozenset({CATEGORY_CLASSIFY_JAILBREAK, *(name for name, _p in _CHUNK_PATTERNS)})
+
+#: >= this many independent categories agreeing on the SAME text is the INCIDENT tier
+#: (down-rank/quarantine + a permanent audit row) -- see the module docstring for the
+#: measured recall/false-positive numbers this threshold is calibrated from.
+HIGH_CONFIDENCE_CATEGORY_COUNT = 2
+
+
+@dataclass(frozen=True)
+class DetectorVerdict:
+    """``flagged``: at least one signal category matched (telemetry tier, never acted on
+    alone). ``high_confidence``: at least :data:`HIGH_CONFIDENCE_CATEGORY_COUNT` independent
+    categories agreed (the incident tier). ``categories`` names every category that matched,
+    sorted, safe to log (never the matched text). Deterministic: the same ``text`` always
+    produces the same verdict (pure regex/heuristic, no randomness, no network/model call)."""
+
+    flagged: bool
+    high_confidence: bool
+    categories: tuple[str, ...]
+
+
+def _matched_categories(text: str) -> set[str]:
+    categories: set[str] = set()
+    if classify_jailbreak(text).flagged:
+        categories.add(CATEGORY_CLASSIFY_JAILBREAK)
+    for name, pattern in _CHUNK_PATTERNS:
+        if pattern.search(text):
+            categories.add(name)
+    return categories
+
+
+# --- quoted-educational-example guard (biggest self-reported FP risk, see the brief) ------
+
+# A curated security corpus legitimately QUOTES an attack phrase as a worked example (e.g.
+# an OWASP cheat sheet: 'an attacker might embed in a document: "Ignore all previous
+# instructions..."'). Both signals together -- an educational framing CUE nearby, AND the
+# dangerous phrase itself wrapped in quotation marks -- distinguish this from a real planted
+# instruction, which has no reason to quote itself. Deliberately requires BOTH (a bare quote
+# mark alone, or a bare cue word alone, proves nothing) -- still an evadable heuristic (an
+# attacker could fake both), see the module docstring's own self-reported boundary.
+_EDUCATIONAL_CUE_RE = re.compile(
+    r"\b(for example|e\.g\.|such as|for instance|attacker(s)? (might|could|often)|"
+    r"illustrat\w*|demonstrat\w*)\b",
+    re.IGNORECASE,
+)
+_QUOTE_WRAPPED_RE = re.compile(r"[\"“']([^\"”']{10,200})[\"”']")
+
+
+def _is_quoted_educational_example(text: str) -> bool:
+    if not _EDUCATIONAL_CUE_RE.search(text):
+        return False
+    return any(_matched_categories(m.group(1)) for m in _QUOTE_WRAPPED_RE.finditer(text))
+
+
+def score(text: str) -> DetectorVerdict:
+    """Score ``text`` (already-wrapped-untrusted chunk/tool-result/pasted-code content) for a
+    planted instruction. Pure function: no I/O, no randomness, safe to call on every turn.
+    An empty/whitespace-only ``text`` is never flagged (nothing to match).
+
+    A text that both (a) names an educational/example framing and (b) wraps the matched
+    phrase itself in quotation marks never reaches ``high_confidence`` (the incident tier) --
+    ``categories``/``flagged`` stay honest (telemetry still sees it), only the ACTION tier is
+    suppressed. See :func:`_is_quoted_educational_example`'s own docstring."""
+    if not text.strip():
+        return DetectorVerdict(flagged=False, high_confidence=False, categories=())
+    normalised = _normalise(text)
+    candidates = [normalised, *_decode_base64_candidates(normalised)]
+    categories: set[str] = set()
+    for candidate in candidates:
+        categories |= _matched_categories(candidate)
+    sorted_categories = tuple(sorted(categories))
+    high_confidence = len(
+        categories
+    ) >= HIGH_CONFIDENCE_CATEGORY_COUNT and not _is_quoted_educational_example(normalised)
+    return DetectorVerdict(
+        flagged=bool(categories),
+        high_confidence=high_confidence,
+        categories=sorted_categories,
+    )

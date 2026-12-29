@@ -57,6 +57,15 @@ class RetrievedChunk:
     # construction (across many test files) is unaffected.
     hidden_text: bool = False
     hidden_text_reasons: tuple[str, ...] = ()
+    # DEC-213/216 (block injection-detector): set by `generation.py` AFTER retrieval, right
+    # before the context is built (never here -- this module has no wrap_untrusted call and
+    # is not the scoring call site, see that block's own re-check). Defaulted so every
+    # pre-existing direct construction is unaffected; `injection_high_confidence` is the
+    # incident-tier bit (>= 2 independent categories), `injection_flagged` the broader
+    # telemetry-tier bit (>= 1 category) -- a high-confidence chunk is always also flagged.
+    injection_flagged: bool = False
+    injection_high_confidence: bool = False
+    injection_categories: tuple[str, ...] = ()
 
 
 def reciprocal_rank_fusion(
