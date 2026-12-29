@@ -20,6 +20,7 @@ Run directly: python3 scripts/backup/local/test_s3_objlock.py
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -203,6 +204,40 @@ class GetBucketDefaultRetentionTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
 
 
+class GetObjectRetentionParsingTest(unittest.TestCase):
+    """Fix round: pure XML-parsing unit test for `get_object_retention`'s own
+    `<RetainUntilDate>` extraction, using the EXACT response shape confirmed live against the
+    pinned SeaweedFS build (`<Mode>COMPLIANCE</Mode><RetainUntilDate>2026-12-24T02:23:08Z
+    </RetainUntilDate>`) -- an earlier version of this slicing was off by one character and
+    silently dropped the year's leading digit (caught by the live end-to-end test, not by a
+    mocked-return-value test, hence this one against the real XML string)."""
+
+    def _client_with_response(self, body: str) -> s3_objlock.S3Client:
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        client._request = lambda *a, **kw: (200, {}, body.encode())  # type: ignore[method-assign]
+        return client
+
+    def test_parses_the_real_seaweedfs_response_shape(self) -> None:
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<Mode>COMPLIANCE</Mode><RetainUntilDate>2026-12-24T02:23:08Z</RetainUntilDate>"
+            "</Retention>"
+        )
+        mode, retain_until = self._client_with_response(body).get_object_retention("b", "k")
+        self.assertEqual(mode, "COMPLIANCE")
+        self.assertEqual(retain_until, "2026-12-24T02:23:08Z")
+
+    def test_governance_mode_and_no_retain_until_date(self) -> None:
+        body = (
+            '<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<Mode>GOVERNANCE</Mode></Retention>"
+        )
+        mode, retain_until = self._client_with_response(body).get_object_retention("b", "k")
+        self.assertEqual(mode, "GOVERNANCE")
+        self.assertIsNone(retain_until)
+
+
 class DrillRetentionDriftTest(unittest.TestCase):
     """16a-backup-iam (DEC-146 option C): cmd_drill's --expected-retention-days check must FAIL
     the whole drill (before even writing a test object) the moment the bucket's live default
@@ -294,6 +329,125 @@ class DrillRetentionDriftTest(unittest.TestCase):
         self.assertNotIn("RETENTION DRIFT", out)
         self.assertIn("FAIL (could not verify)", out)
         self.assertEqual(rc, 2)
+
+
+class ListPrefixPaginationTest(unittest.TestCase):
+    """Fix round: `list_prefix` must follow ListObjectsV2 pagination
+    (`IsTruncated`/`NextContinuationToken`), not just read the first page -- past 1,000
+    objects under a prefix, the newest backup could sit on a later page and never be seen."""
+
+    def _client_with_pages(self, pages: list[str]) -> s3_objlock.S3Client:
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        calls: list[dict] = []
+
+        def fake_request(method, path, query, body, headers):
+            calls.append(dict(query or {}))
+            return 200, {}, pages[len(calls) - 1].encode()
+
+        client._request = fake_request  # type: ignore[method-assign]
+        client._test_calls = calls  # type: ignore[attr-defined]
+        return client
+
+    def test_single_page_not_truncated(self) -> None:
+        body = (
+            "<ListBucketResult><Contents><Key>backups/a</Key></Contents>"
+            "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        )
+        client = self._client_with_pages([body])
+        self.assertEqual(client.list_prefix("b", "backups/"), ["backups/a"])
+        self.assertEqual(len(client._test_calls), 1)  # type: ignore[attr-defined]
+
+    def test_follows_next_continuation_token_across_pages(self) -> None:
+        page1 = (
+            "<ListBucketResult><Contents><Key>backups/a</Key></Contents>"
+            "<IsTruncated>true</IsTruncated>"
+            "<NextContinuationToken>TOKEN-1</NextContinuationToken></ListBucketResult>"
+        )
+        page2 = (
+            "<ListBucketResult><Contents><Key>backups/b</Key></Contents>"
+            "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        )
+        client = self._client_with_pages([page1, page2])
+        self.assertEqual(client.list_prefix("b", "backups/"), ["backups/a", "backups/b"])
+        self.assertEqual(client._test_calls[1]["continuation-token"], "TOKEN-1")  # type: ignore[attr-defined]
+
+    def test_truncated_with_no_token_stops_instead_of_looping_forever(self) -> None:
+        page1 = (
+            "<ListBucketResult><Contents><Key>backups/a</Key></Contents>"
+            "<IsTruncated>true</IsTruncated></ListBucketResult>"
+        )
+        client = self._client_with_pages([page1])
+        self.assertEqual(client.list_prefix("b", "backups/"), ["backups/a"])
+
+
+class CheckLatestBackupRetentionDaysTest(unittest.TestCase):
+    """Fix round: `check-latest-backup --expected-retention-days` must FAIL when the real
+    backup's own RetainUntilDate ends sooner than the configured retention counted from its
+    own filename timestamp -- confirming only that it is locked AT ALL (the pre-fix check)
+    would miss a bucket default retention lowered after that backup was written."""
+
+    class _Args:
+        def __init__(self, expected_retention_days):
+            self.endpoint = "http://example.invalid"
+            self.bucket = "b"
+            self.access_key_env = "FAKE_CLB_AK"
+            self.secret_key_env = "FAKE_CLB_SK"
+            self.prefix = "backups/"
+            self.max_age_hours = 26.0
+            self.expected_retention_days = expected_retention_days
+
+    def setUp(self) -> None:
+        os.environ["FAKE_CLB_AK"] = "ak"
+        os.environ["FAKE_CLB_SK"] = "sk"
+
+    @staticmethod
+    def _key_ts() -> str:
+        # One hour old: well inside the default 26h max-age check, which this test class is
+        # not about -- a fixed past timestamp would otherwise age out and fail there first.
+        return (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1)).strftime(
+            "%Y%m%dT%H%M%SZ"
+        )
+
+    def _run(self, *, key_ts: str, retain_until_iso, expected_days=7, mode="COMPLIANCE"):
+        args = self._Args(expected_days)
+        client = s3_objlock._client_from_args(args)
+        key = f"backups/secrag-{key_ts}.dump.age"
+        client.list_prefix = lambda bucket, prefix: [key]  # type: ignore[method-assign]
+        client.head_object = lambda bucket, k: {"content-length": "123"}  # type: ignore[method-assign]
+        client.get_object_retention = lambda bucket, k: (mode, retain_until_iso)  # type: ignore[method-assign]
+        client.get_object_head_bytes = lambda bucket, k, length: s3_objlock.AGE_HEADER_PREFIX  # type: ignore[method-assign]
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client):
+            rc = s3_objlock.cmd_check_latest_backup(args)
+        return rc, buf.getvalue(), err.getvalue()
+
+    def test_retention_matching_the_expectation_passes(self) -> None:
+        key_ts = self._key_ts()
+        created = datetime.datetime.strptime(key_ts, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
+        retain_until = (created + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, out, err = self._run(key_ts=key_ts, retain_until_iso=retain_until, expected_days=7)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("PASS", out)
+        self.assertEqual(err, "")
+
+    def test_shorter_retention_than_expected_fails(self) -> None:
+        key_ts = self._key_ts()
+        created = datetime.datetime.strptime(key_ts, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
+        retain_until = (created + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, _out, err = self._run(key_ts=key_ts, retain_until_iso=retain_until, expected_days=7)
+        self.assertEqual(rc, 1)
+        self.assertIn("locked for only", err)
+
+    def test_missing_retain_until_date_fails(self) -> None:
+        rc, _out, err = self._run(key_ts=self._key_ts(), retain_until_iso=None, expected_days=7)
+        self.assertEqual(rc, 1)
+        self.assertIn("no RetainUntilDate", err)
+
+    def test_no_expectation_skips_the_check_entirely(self) -> None:
+        rc, out, err = self._run(key_ts=self._key_ts(), retain_until_iso=None, expected_days=None)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("PASS", out)
 
 
 class _FakeHeadBucketClient:

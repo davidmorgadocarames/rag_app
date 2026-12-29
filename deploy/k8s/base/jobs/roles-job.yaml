@@ -30,6 +30,14 @@
 # why that can happen and why rag alone can never repair it -- scripts/k8s/deploy-local.sh
 # runs scripts/k8s/roles-admin-repair.sh right before this Job on every deploy, re-asserting
 # rag's ADMIN via a local-socket `kubectl exec` into the primary pod (never the network).
+#
+# activeDeadlineSeconds: 300 (5 min). Hard k8s-level cap on the POD's own running time
+# (separate from deploy-local.sh's own `kubectl wait --timeout`, ROLES_TIMEOUT, default 120s):
+# applying db/roles.sql is a handful of CREATE ROLE/GRANT statements with no table scan, so a
+# real run finishes in seconds -- 5 min already leaves a wide margin for a slow/contended node,
+# while still failing a pod stuck on a bad image (ImagePullBackOff) instead of running forever
+# and blocking the next deploy-local.sh run on the shared cluster (same root cause this block
+# fixes for the `migrate` Job, see migrate-job.yaml).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -40,6 +48,7 @@ metadata:
     app.kubernetes.io/part-of: secrag
 spec:
   backoffLimit: 0
+  activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 3600
   template:
     metadata:

@@ -9,6 +9,7 @@
 3. Exit code: `0` PASS, `1` FAIL, `2` BLOCKED (no covering spec for this id, or a missing prerequisite -- e.g. nothing reachable at `--base-url`).
 4. A feature with no e2e spec (see the coverage table below) can still be checked with its own health/quality probe: `python -m rag_app.devtools.registry_check`.
 5. DA-HB-2: the **mode** column below says whether a feature's covering spec(s) create/change real remote state (`mutating` -- account creation, e-mail sending, erasure, a lab run) or only read it (`read-only`). Against a remote `--base-url`, `scripts/dev/verify.sh` refuses a `mutating` feature unless `--allow-remote-writes` is also passed; a `read-only` feature needs no flag.
+6. `FeatureEntry.switchable` (default `False`, not shown as its own column -- no entry sets it `True` as of this commit) is the ONLY way a feature can ever be a rollout target at all; a security/privacy/stack/admin/quality control never opts in, by construction. See `docs/adr/adr_phase15_switches.md`'s "Rollout enforcement" section.
 
 ## Features by group
 
