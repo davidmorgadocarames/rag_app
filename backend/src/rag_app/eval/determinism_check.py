@@ -228,10 +228,10 @@ def run_determinism_check(
 
 
 def majority_vote(verdicts: list[bool]) -> bool:
-    """Majority vote over N repeated correctness verdicts for one exam item (DEC-206 follow-up:
-    repeats are averaged/majority-scored so one unlucky generation cannot flip the exam gate's
-    verdict for an item this check found unstable). A tie (an even N split exactly in half) is
-    resolved to ``False`` -- conservative: the gate should never mark an item "correct" when the
+    """Majority vote over N repeated correctness verdicts for one exam item: repeats are
+    averaged/majority-scored so one unlucky generation cannot flip the exam gate's verdict for
+    an item this check found unstable. A tie (an even N split exactly in half) is resolved to
+    ``False`` -- conservative: the gate should never mark an item "correct" when the
     repeated runs themselves could not agree. ``N=1`` degenerates to returning that one verdict.
     Raises ``ValueError`` on an empty list (a caller bug, never a real exam result)."""
     if not verdicts:

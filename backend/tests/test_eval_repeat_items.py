@@ -1,5 +1,5 @@
 """Unit tests for the repeat+majority-vote scoring `rag_app.eval.runner.evaluate` applies to
-items `rag_app.eval.determinism_check` found unstable (DEC-206 follow-up).
+items `rag_app.eval.determinism_check` found unstable.
 
 No DB/LLM: `retrieve`/`answer_from_chunks`/`judge_correctness` are monkeypatched on their
 SOURCE modules, the same style `test_eval.py` already uses. Every test here fails on code

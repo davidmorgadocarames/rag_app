@@ -192,14 +192,16 @@ def evaluate(
             correct = False
         else:
             correct = judge_correctness(chat, item.question, item.ground_truth, answer.text)
-            # DEC-206 follow-up: this item's answer text was found to vary run-to-run at
-            # temperature 0 (the committed determinism check) -- the SAME retrieved chunks are
-            # reused (retrieval itself was already found stable for every such item), only the
-            # answer+judge step repeats, so the majority verdict can never be skewed by a
-            # ranking that happened to differ on one of the repeats.
+            # This item's answer text was found to vary run-to-run at temperature 0: the SAME
+            # retrieved chunks are reused (retrieval itself was already found stable for every
+            # such item), only the answer+judge step repeats, so the majority verdict can never
+            # be skewed by a ranking that happened to differ on one of the repeats.
             if item.id in unstable_ids and item.prepared_reply is None:
                 verdicts = [correct]
                 for _ in range(REPEAT_RUNS - 1):
+                    # Merge-time reminder: once an output-language notice kwarg exists on
+                    # answer_from_chunks, pass the same value here as the call above so repeated
+                    # runs of one item stay consistent with the original call's language notice.
                     repeat_answer = answer_from_chunks(item_chat, item.question, chunks)
                     verdicts.append(
                         False
