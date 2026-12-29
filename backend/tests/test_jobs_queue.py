@@ -1,4 +1,4 @@
-"""The `jobs` queue (0026, T17.2.1, block 17-D1): claim/lease/cancel primitives against a
+"""The `jobs` queue (0027, T17.2.1, block 17-D1): claim/lease/cancel primitives against a
 real Postgres database (`FOR UPDATE SKIP LOCKED`, `pg_notify`, Fernet-encrypted payload)."""
 
 from __future__ import annotations

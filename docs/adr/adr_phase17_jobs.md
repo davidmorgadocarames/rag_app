@@ -1,6 +1,6 @@
 # ADR phase 17 — Generic async job queue + worker (block 17-D1, T17.2.1-3)
 
-- **Status:** Done, **dormant** (X13, DEC-076). One `jobs` table (migration 0026),
+- **Status:** Done, **dormant** (X13, DEC-076). One `jobs` table (migration 0027),
   `rag_app.jobs.queue`/`rag_app.jobs.worker`, four dormant HTTP routes
   (`rag_app.api.features.jobs`). Nothing in the normal (prod) shape mounts a route or runs
   a worker against a real job — the first real producer (16b-roles-be's `chat_generation`)
@@ -119,7 +119,7 @@ security record) — defence in depth alongside `ON DELETE CASCADE`, same shape 
   safe by construction. Checked separately: `request_cancel` on a job that is `queued` but
   never yet claimed already transitioned it straight to `cancelled` (no lease involved) —
   that path needed no change.
-- **Second partial index.** Migration 0026 (same file, still unmerged) gained
+- **Second partial index.** Migration 0027 (same file, still unmerged) gained
   `ix_jobs_lease_reclaim ON jobs (lease_expires_at) WHERE status IN ('starting',
   'running')`, covering `claim_next`'s stale-lease-reclaim branch — previously only the
   `queued` branch had an index (`ix_jobs_claimable`), and the reclaim branch fell back to a
