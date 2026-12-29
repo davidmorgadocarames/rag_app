@@ -182,18 +182,23 @@ regexes = ['''aVeryLongRandomSecretValue1234567890''']
 # A Sealed Secrets v2 `encryptedData` value -- an RSA-OAEP-wrapped session key followed by an
 # AES-GCM payload, always 700+ base64 characters in this repo's 4096-bit cluster key (checked:
 # shortest live value is 712 chars; see deploy/k8s/overlays/local/sealed-secrets.yaml), and
-# always starting with the SealedSecret v2 ciphertext prefix "Ag". Both the PATH (the one real
-# sealed-secrets manifest, never any other file) AND the line shape (an identifier, a colon,
+# always starting with the SealedSecret v2 ciphertext prefix "Ag". Both the PATH (the real
+# sealed-secrets manifests, never any other file) AND the line shape (an identifier, a colon,
 # then an "Ag"-prefixed 300+ char base64 run) must match -- a long base64 run in any OTHER
-# tracked file, or a value in this same file that is NOT "Ag"-prefixed (never went through
+# tracked file, or a value in these same files that is NOT "Ag"-prefixed (never went through
 # kubeseal), is still caught by whichever rule normally flags it (proven by
 # backend/tests/test_devtools.py's real-gitleaks-binary tests). `regexTarget = "line"` is
 # required here: the default target ("secret") would check a shorter, rule-dependent capture
 # that does not reliably include the leading key name every custom/default rule produces.
+# Covers both the local overlay's manifest and the local-live overlay's manifest (same v2
+# ciphertext shape, a second real sealed-secrets document for a different namespace).
 [[allowlists]]
-description = "Sealed Secrets v2 encryptedData ciphertext (300+ base64 chars, Ag-prefixed) -- path+shape scoped to the one real sealed-secrets manifest"
+description = "Sealed Secrets v2 encryptedData ciphertext (300+ base64 chars, Ag-prefixed) -- path+shape scoped to the real sealed-secrets manifests"
 condition = "and"
-paths = ['''^deploy/k8s/overlays/local/sealed-secrets\.yaml$''']
+paths = [
+  '''^deploy/k8s/overlays/local/sealed-secrets\.yaml$''',
+  '''^deploy/k8s/overlays/local-live/sealed-secrets\.yaml$''',
+]
 regexTarget = "line"
 regexes = ['''^\s*[A-Za-z0-9_.-]+:\s*Ag[A-Za-z0-9+/]{300,}={0,2}\s*$''']
 
