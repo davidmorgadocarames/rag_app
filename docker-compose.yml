@@ -137,16 +137,23 @@ services:
     user: "${SECRAG_UID:-1000}:${SECRAG_GID:-1000}"
     # T15.11.3 (15-H-containers): read-only root FS except the two explicit writable mounts
     # this loop actually needs -- the `/tombstones` bind mount above (the export itself) and
-    # a `/tmp` tmpfs (BlobExport's `tempfile.TemporaryDirectory()`, rag_app/purger.py; unused
-    # by the local LocalExport path this compose service runs, but harmless to provide).
+    # a `/tmp` tmpfs for any library that expects a writable temp dir (same convention as the
+    # other jobs-image services below; `_write_purge_metric`'s own temp file is written under
+    # `BACKUP_METRICS_DIR` below, not `/tmp`).
     read_only: true
     tmpfs:
       - /tmp
     environment:
       DATABASE_URL: postgresql+psycopg://secrag_purger:${SECRAG_PURGER_PASSWORD:-}@db:5432/rag
       ENV: ${ENV:-prod}
+      # Same node-exporter textfile-collector directory
+      # push.sh/drill.sh write into (BACKUP_METRICS_DIR, metrics.sh) -- writable here
+      # (unlike node-exporter's own :ro mount below), so a failed/successful purge pass is
+      # also an alertable Prometheus signal, not just a log line.
+      BACKUP_METRICS_DIR: /secrag-backup-metrics
     volumes:
       - ./.tombstones:/tombstones
+      - ./deploy/prometheus/textfile-collector:/secrag-backup-metrics
     depends_on:
       db:
         condition: service_healthy

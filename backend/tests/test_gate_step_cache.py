@@ -670,6 +670,68 @@ def test_docker_prod_fingerprint_does_not_invalidate_on_an_unrelated_file(
     assert hit["sha"] == sha_a
 
 
+@needs_git
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "deploy/k8s/sandbox/image/Dockerfile",
+        "deploy/k8s/sandbox/image/smoke_test.sh",
+        "deploy/k8s/sandbox/image/semgrep-rules/sql_injection.yaml",
+        "deploy/k8s/sandbox/image/eslint-security.config.js",
+        "deploy/k8s/sandbox/deployment.yaml",
+        "backend/src/rag_app/codefix/sandbox_service.py",
+        "backend/src/rag_app/__init__.py",
+        "backend/eval/code_golden_set.json",
+    ],
+)
+def test_sandbox_image_fingerprint_covers_every_real_build_and_fixture_input(
+    tmp_path: Path, changed_path: str
+) -> None:
+    """smoke_test.sh builds the image from the Dockerfile (which COPYs only
+    backend/src/rag_app/__init__.py and codefix/**, plus the semgrep rules/eslint config),
+    reads the real runtime shape from deployment.yaml, and reads its 4 fixtures from
+    code_golden_set.json -- a change to any one of them can change the step's outcome, so a
+    stale cached PASS must never survive it."""
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha_a = _commit(repo, {changed_path: "old\n"}, "initial")
+    key_a = gate_cache.key("sandbox-image", repo, sha_a)
+    gate_cache.record("sandbox-image", key_a, "PASS", sha_a, 1.0, cache_dir=cache_dir)
+
+    sha_b = _commit(repo, {changed_path: "new\n"}, f"change {changed_path}")
+    key_b = gate_cache.key("sandbox-image", repo, sha_b)
+
+    assert key_b != key_a, f"sandbox-image fingerprint did not invalidate on {changed_path}"
+    assert gate_cache.lookup("sandbox-image", key_b, cache_dir=cache_dir) is None
+
+
+@needs_git
+def test_sandbox_image_fingerprint_does_not_invalidate_on_an_unrelated_file(
+    tmp_path: Path,
+) -> None:
+    """A file outside every one of sandbox-image's globs (and outside ALWAYS_INVALIDATE) must
+    still be a cache hit -- the fingerprint must not have widened into a full-repo match."""
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha_a = _commit(
+        repo,
+        {"deploy/k8s/sandbox/image/Dockerfile": "v1\n", "README.md": "before\n"},
+        "initial",
+    )
+    key_a = gate_cache.key("sandbox-image", repo, sha_a)
+    gate_cache.record("sandbox-image", key_a, "PASS", sha_a, 1.0, cache_dir=cache_dir)
+
+    sha_b = _commit(repo, {"README.md": "after\n"}, "unrelated doc change")
+    key_b = gate_cache.key("sandbox-image", repo, sha_b)
+
+    assert key_a == key_b
+    hit = gate_cache.lookup("sandbox-image", key_b, cache_dir=cache_dir)
+    assert hit is not None
+    assert hit["sha"] == sha_a
+
+
 # --- store: lookup() / record() -----------------------------------------------------------
 
 

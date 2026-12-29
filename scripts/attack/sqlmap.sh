@@ -28,7 +28,8 @@ mkdir -p "$out_dir"
 container_name="secrag-attack-sqlmap-${RUN_ID:-$$}"
 
 attack_run_with_kill_watch "$run_dir" "$container_name" "sqlmap" \
-  docker run --rm --name "$container_name" -v "$out_dir:/out:rw" "$SQLMAP_IMAGE" \
+  docker run --rm --network "$ATTACK_NETWORK" --name "$container_name" \
+  -v "$out_dir:/out:rw" "$SQLMAP_IMAGE" \
   -u "$target" --batch --level 3 --risk 1 --output-dir=/out "$@"
 
 printf '%s\n' "$out_dir"

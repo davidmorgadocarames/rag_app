@@ -131,8 +131,16 @@ export function enforcedTone(enforced: boolean): FeatureStatusKey {
   return enforced ? "ok" : "off";
 }
 
-export function enforcedLabel(enforced: boolean): string {
-  return enforced ? "Enforced" : "Not yet enforced";
+/** A `rollout` row's own `enforced: false` means something
+ * DIFFERENT from every other category's -- it is never "not wired up yet" (every rollout
+ * row IS wired, `rag_app.rollout.require_rollout`), it means the TARGET feature is a
+ * security/privacy/stack/admin control (or has simply not opted in) and the backend read
+ * side (`is_enabled_for`) is correctly IGNORING whatever this row says. `category` decides
+ * which label applies -- `"rollout"` with `enforced=false` always reads "Ignored", never
+ * "Not yet enforced" (which stays for `agent_tools`/any future not-yet-wired category). */
+export function enforcedLabel(enforced: boolean, category: string): string {
+  if (enforced) return "Enforced";
+  return category === "rollout" ? "Ignored — security control" : "Not yet enforced";
 }
 
 // --- expiry picker: <input type="datetime-local"> <-> ISO ----------------------------------
