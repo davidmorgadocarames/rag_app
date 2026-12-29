@@ -670,7 +670,23 @@ STEP_SECONDS = Histogram(
 # automatically, the moment a new ``Counter``/``Gauge``/``Histogram`` module-level object
 # declares a label name that was never reviewed, without anyone having to add a new test.
 SAFE_METRIC_LABELS: frozenset[str] = frozenset(
-    {"stage", "step", "result", "kind", "route_group", "reason", "intent", "outcome", "pattern"}
+    {
+        "stage",
+        "step",
+        "result",
+        "kind",
+        "route_group",
+        "reason",
+        "intent",
+        "outcome",
+        "pattern",
+        # "category": INJECTION_SIGNAL_TOTAL's fixed category vocabulary (classify_jailbreak/
+        # imperative_override_en/imperative_override_es/forged_system_role_label), never
+        # free text. "surface": INJECTION_INCIDENT_TOTAL's fixed caller vocabulary
+        # (chunk/tool_result/code_snippet), never free text either.
+        "category",
+        "surface",
+    }
 )
 
 
