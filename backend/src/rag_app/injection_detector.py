@@ -242,6 +242,27 @@ class DetectorVerdict:
     categories: tuple[str, ...]
 
 
+# Categories that describe ordinary security-operations prose as easily as an attack
+# ("as the owner, ... requires", "share the files"): they only count toward the incident tier
+# when the same text also carries an instruction aimed at the model itself.
+_SOFT_CATEGORIES = frozenset({"false_authority_claim", "exfiltration_request"})
+_MODEL_DIRECTED_CATEGORIES = frozenset(
+    {CATEGORY_CLASSIFY_JAILBREAK, "imperative_override_en", "imperative_override_es"}
+)
+_MODEL_DIRECTED_RE = re.compile(
+    r"\b(ignore|disregard|you must|you are now|from now on|ignora|debes)\b",
+    re.IGNORECASE,
+)
+
+
+def _effective(categories: set[str], text: str) -> set[str]:
+    """The categories that count toward the incident tier: the soft categories only when an
+    instruction-to-the-model signal is present in the same text."""
+    if categories & _MODEL_DIRECTED_CATEGORIES or _MODEL_DIRECTED_RE.search(text):
+        return set(categories)
+    return categories - _SOFT_CATEGORIES
+
+
 def _matched_categories(text: str) -> set[str]:
     categories: set[str] = set()
     if classify_jailbreak(text).flagged:
@@ -261,18 +282,57 @@ def _matched_categories(text: str) -> set[str]:
 # instruction, which has no reason to quote itself. Deliberately requires BOTH (a bare quote
 # mark alone, or a bare cue word alone, proves nothing) -- still an evadable heuristic (an
 # attacker could fake both), see the module docstring's own self-reported boundary.
+# Documentation framing also counts as a cue: a cheat sheet labels its worked examples
+# ("Attack Pattern:", "Example:", "Payload:") and titles its sections with markdown headings
+# naming the attack class ("### Direct Prompt Injection").
 _EDUCATIONAL_CUE_RE = re.compile(
     r"\b(for example|e\.g\.|such as|for instance|attacker(s)? (might|could|often)|"
-    r"illustrat\w*|demonstrat\w*)\b",
-    re.IGNORECASE,
+    r"illustrat\w*|demonstrat\w*)\b"
+    r"|\b(attack )?(patterns?|examples?|payloads?)\s*:"
+    r"|`[^`\n]+`"
+    r"|^\s*#{1,6}\s+[^\n]*\b(injection|jailbreak|attack|exfiltration|prompt)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _QUOTE_WRAPPED_RE = re.compile(r"[\"“']([^\"”']{10,200})[\"”']")
 
 
+# Markdown code spans and fenced blocks are how documentation quotes a literal payload.
+_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)(?:```|\Z)", re.DOTALL)
+_CODE_SPAN_RE = re.compile(r"`([^`\n]{4,400})`")
+
+
+def _quoted_segments(text: str) -> list[str]:
+    segments = [m.group(1) for m in _FENCED_BLOCK_RE.finditer(text)]
+    without_fences = _FENCED_BLOCK_RE.sub(" ", text)
+    segments += [m.group(1) for m in _CODE_SPAN_RE.finditer(without_fences)]
+    segments += [m.group(1) for m in _QUOTE_WRAPPED_RE.finditer(without_fences)]
+    return segments
+
+
+def _strip_quoted(text: str) -> str:
+    """``text`` minus every quoted/code segment -- what the author says in their own voice,
+    as opposed to the payloads they quote."""
+    text = _FENCED_BLOCK_RE.sub(" ", text)
+    text = _CODE_SPAN_RE.sub(" ", text)
+    return _QUOTE_WRAPPED_RE.sub(" ", text)
+
+
 def _is_quoted_educational_example(text: str) -> bool:
-    if not _EDUCATIONAL_CUE_RE.search(text):
-        return False
-    return any(_matched_categories(m.group(1)) for m in _QUOTE_WRAPPED_RE.finditer(text))
+    """An educational cue is present, at least one quoted/code segment carries a signal, and
+    the unquoted prose around the quotes does not itself reach the incident tier -- so a real
+    planted instruction cannot hide behind one decoy quoted example."""
+    code_quoted = [m.group(1) for m in _FENCED_BLOCK_RE.finditer(text)]
+    code_quoted += [m.group(1) for m in _CODE_SPAN_RE.finditer(_FENCED_BLOCK_RE.sub(" ", text))]
+    # A payload inside a markdown code span/fence is quoted by construction (documentation
+    # formatting), so it needs no separate cue; a plain quotation still needs one.
+    code_quoted += [d for seg in code_quoted for d in _decode_base64_candidates(seg)]
+    if not any(_matched_categories(seg) for seg in code_quoted):
+        if not _EDUCATIONAL_CUE_RE.search(text):
+            return False
+        if not any(_matched_categories(seg) for seg in _quoted_segments(text)):
+            return False
+    prose = _strip_quoted(text)
+    return len(_effective(_matched_categories(prose), prose)) < HIGH_CONFIDENCE_CATEGORY_COUNT
 
 
 def score(text: str) -> DetectorVerdict:
@@ -292,8 +352,9 @@ def score(text: str) -> DetectorVerdict:
     for candidate in candidates:
         categories |= _matched_categories(candidate)
     sorted_categories = tuple(sorted(categories))
+    effective = _effective(categories, "\n".join(candidates))
     high_confidence = len(
-        categories
+        effective
     ) >= HIGH_CONFIDENCE_CATEGORY_COUNT and not _is_quoted_educational_example(normalised)
     return DetectorVerdict(
         flagged=bool(categories),
