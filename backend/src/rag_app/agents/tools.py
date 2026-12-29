@@ -52,13 +52,13 @@ splits into, not on its raw character count, so it lives in the tool body, not t
 against live Postgres -- nothing calls these tools from a live endpoint yet (X13 dormant;
 see the ADR), so that gap is deferred to the block that wires a live caller.
 
-**DEC-213/216 (block injection-detector):** only :func:`search_corpus` (the tool whose
-output is raw retrieved corpus text, the closest analogue to the plain-chat chunk path) is
-wired to the layer-3 scorer today -- ``get_document_section``/``compare_corpus_versions``
-(a diff, or the fixed ``SOURCE_NOT_AVAILABLE`` sentinel) and ``verify_content_against_corpus``
-(short verdict labels, a MODEL-supplied claim as input, not retrieved text) are a disclosed,
-intentional deferral, not an oversight -- see the ADR's "injection-detector" decision
-section for why and a follow-up recommendation.
+**Injection-pattern scoring:** only :func:`search_corpus` (the tool whose output is raw
+retrieved corpus text, the closest analogue to the plain-chat chunk path) is wired to the
+soft-signal scorer today -- ``get_document_section``/``compare_corpus_versions`` (a diff, or
+the fixed ``SOURCE_NOT_AVAILABLE`` sentinel) and ``verify_content_against_corpus`` (short
+verdict labels, a MODEL-supplied claim as input, not retrieved text) are a disclosed,
+intentional deferral, not an oversight -- see the ADR's own decision section on the
+calibrated soft-signal detector for why and a follow-up recommendation.
 """
 
 from __future__ import annotations
@@ -234,7 +234,7 @@ def _escape_ilike(value: str) -> str:
 
 
 def _record_tool_injection_incident(session: Session | None, *, source_id: str) -> None:
-    """DEC-213/216: same "caller commits, session=None skips silently" contract as
+    """Same "caller commits, session=None skips silently" contract as
     ``generation._record_injection_detected_alert`` -- a separate, tool-surface call site
     (never importing from ``generation.py``, which would create a backend <-> agents
     dependency this module does not otherwise have) so the two layers stay independent."""
@@ -251,12 +251,12 @@ def _record_tool_injection_incident(session: Session | None, *, source_id: str) 
 def _score_tool_text(
     text_value: str, *, session: Session | None, surface: str, source_id: str
 ) -> tuple[str, bool]:
-    """DEC-213/216 layer 3: score ``text_value`` (one tool-result chunk/body, about to be
-    wrapped as untrusted data) with :func:`rag_app.injection_detector.score`. Returns
-    ``(possibly-annotated text, quarantined)`` -- a quarantined result is signalled by an
-    empty string + ``True``; the CALLER drops it from the joined output, never refusing the
-    whole tool call (DEC-213's "never a hard, corpus-wide block" also applies per-tool-call
-    here: one bad chunk never withholds every other result in the same call)."""
+    """Score ``text_value`` (one tool-result chunk/body, about to be wrapped as untrusted
+    data) with :func:`rag_app.injection_detector.score`. Returns ``(possibly-annotated text,
+    quarantined)`` -- a quarantined result is signalled by an empty string + ``True``; the
+    CALLER drops it from the joined output, never refusing the whole tool call ("never a
+    hard, corpus-wide block" also applies per-tool-call here: one bad chunk never withholds
+    every other result in the same call)."""
     if not text_value.strip():
         return text_value, False
     verdict = score_injection(text_value)
@@ -279,9 +279,9 @@ def _score_tool_text(
 def search_corpus(ctx: ToolContext, query: str) -> str:
     """DEC-093: corpus-agnostic hybrid search + rerank, the researcher step's main tool.
 
-    DEC-213/216: each result line is scored independently (never the joined blob) so one
-    high-confidence hit down-ranks/quarantines only ITS OWN chunk, same per-source
-    granularity as the plain-chat retrieval path in ``generation.py``."""
+    Each result line is scored independently (never the joined blob) so one high-confidence
+    hit down-ranks/quarantines only ITS OWN chunk, same per-source granularity as the
+    plain-chat retrieval path in ``generation.py``."""
     session = ctx.session
     if session is None:
         return wrap_untrusted(SEARCH_CORPUS, "")

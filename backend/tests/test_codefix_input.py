@@ -356,7 +356,7 @@ def test_prepare_code_input_has_no_warning_without_a_secret() -> None:
     assert result.secret_categories == ()
 
 
-# --- DEC-213/216 (block injection-detector): layer-3 soft-signal scoring ------------------
+# --- soft-signal scoring for a planted instruction inside the pasted snippet --------------
 
 
 def test_prepare_code_input_flags_a_planted_instruction_but_never_refuses() -> None:
@@ -384,8 +384,8 @@ def test_prepare_code_input_has_no_injection_flag_for_ordinary_code() -> None:
 
 
 def test_prepare_code_input_a_literal_comment_does_not_over_trigger() -> None:
-    """DEC-216 Sec 1's own widened-reuse risk: a string literal used for unrelated parsing
-    logic, naming no instruction-like object word, must not be flagged at all."""
+    """A string literal used for unrelated parsing logic, naming no instruction-like object
+    word, must not be flagged at all -- a widened-reuse risk of scoring code text at all."""
     snippet = 'parser.add_rule(comment="ignore previous line", applies_to="legacy blocks")\n'
     result = prepare_code_input(snippet)
     assert result.injection_flagged is False

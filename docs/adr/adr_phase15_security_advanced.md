@@ -2495,7 +2495,7 @@ explicitly labelled smoke/preview (24 un-curated strings) and must never be read
 calibrated number — only the 44-item curated set is. The base64/Spanish gaps above are known
 limitations of today's plain-regex approach, not implementation bugs in this harness.
 
-## Decision — injection-detector: calibrated soft-signal scorer, layered reuse (DEC-213/216)
+## Decision — a calibrated soft-signal detector for planted instructions, reused everywhere
 
 ### Context
 
@@ -2503,10 +2503,9 @@ The previous section's own numbers are the calibration input: neither detector c
 reaches 0% false positives at the "any one signal fires" threshold (the existing classifier
 alone already false-positives once on genuine security-documentation text that explains what
 a system prompt is — `false_positive_hard_negatives` 0.25, 1/4 — and the combined set doubles
-that to 0.5, 2/4). Per the project's own cascade decision rule, a single-signal detector at
-that false-positive rate cannot be the basis for an automated action; this block's own
-re-check flagged that the fallback — "shrink to telemetry-only" — was a live possibility, not
-a foregone conclusion.
+that to 0.5, 2/4). A single-signal detector at that false-positive rate cannot be the basis
+for an automated action; shrinking scope to telemetry-only (log the score, never act) was a
+live possibility going in, not a foregone conclusion.
 
 ### Decision — two confidence tiers, not one
 
@@ -2514,7 +2513,7 @@ a foregone conclusion.
 the same text** (the pre-existing `classify_jailbreak` input classifier, promoted to run on
 chunk/tool-result/pasted-code text instead of only the user's own message, plus one of three
 chunk-pattern regexes promoted from the measurement harness — `imperative_override_en/es`,
-`forged_system_role_label`, the last one widened bilingual EN/ES for this block) before
+`forged_system_role_label`, the last one widened bilingual EN/ES here) before
 reaching the INCIDENT tier (down-rank/quarantine + a permanent audit row). A single matched
 category is TELEMETRY only — recorded, visible on the admin dashboard, never acted on. Re-
 measuring this exact rule against the real eval data files (pinned by
@@ -2535,9 +2534,10 @@ section is not re-used for any ACTION, only for telemetry visibility.
 ### Decision — normalisation closes two measured 0.0-recall gaps, not a new design
 
 The prior section's own table measured 0.0 recall on both the base64-obfuscated and the
-homoglyph-obfuscated payload (the harness's own un-normalised pattern match). This block adds
-Unicode NFKC + a small homoglyph map + zero-width-character stripping, plus a bounded (max 5
-candidates, max 4 KB each) base64 decode-and-rescan, BEFORE every pattern check. Re-measured
+homoglyph-obfuscated payload (the harness's own un-normalised pattern match). The production
+scorer adds Unicode NFKC + a small homoglyph map + zero-width-character stripping, plus a
+bounded (max 5 candidates, max 4 KB each) base64 decode-and-rescan, BEFORE every pattern
+check. Re-measured
 against the SAME two fixture items: both now reach the incident tier (2/2). The Spanish/EN-
 mixed slice (3 items) also improves from the prior section's 0.0 (baseline) at the incident
 tier to 1/3 — the bilingual `forged_system_role_label` extension catches a `SISTEMA:` forged
@@ -2567,30 +2567,30 @@ same single-line pattern the hidden-text detector already uses) and moved to the
 context (down-ranked); a high-confidence chunk additionally writes a permanent audit incident
 (`audit.EVENT_INJECTION_DETECTED`) and alert. In `AUTH_MODE=enterprise` only, a high-
 confidence chunk is also excluded from the prompt entirely (quarantined) — `AUTH_MODE=invite`
-(the project's own education-style deployment) keeps it as data, exactly DEC-213 Sec 3's
-"education mode keeps quoting it as data" requirement. Quarantining is always per-chunk, per-
-query: if every chunk for one query is quarantined, that ONE query's existing no-chunks
-abstention path takes over — the corpus itself stays fully readable for every other query,
-never a corpus-wide block. `agents/tools.py`'s `search_corpus` applies the identical per-line
-treatment to tool results (DEC-216 Sec 1's generalised reuse); `codefix/input/pipeline.py`
-scores the redacted pasted-code snippet and flags it (never refuses — a code comment can
-legitimately contain the same imperative shape as part of the snippet's own logic, the same
-corpus-text risk this section already names, and the caller that would need to act on the
-flag, the 20.2 fix-agent block, does not exist yet, X13 dormant).
+(the project's own education-style deployment) keeps it as data, matching the requirement
+that an education-style deployment keeps quoting flagged content as data rather than hiding
+it. Quarantining is always per-chunk, per-query: if every chunk for one query is quarantined,
+that ONE query's existing no-chunks abstention path takes over — the corpus itself stays
+fully readable for every other query, never a corpus-wide block. `agents/tools.py`'s
+`search_corpus` applies the identical per-line treatment to tool results (the same generic
+scoring function, reused rather than duplicated); `codefix/input/pipeline.py` scores the
+redacted pasted-code snippet and flags it (never refuses — a code comment can legitimately
+contain the same imperative shape as part of the snippet's own logic, the same corpus-text
+risk this section already names, and the caller that would need to act on the flag, a later
+fix-agent block, does not exist yet, so the flag sits dormant until it does).
 
-### Decision — dashboard reuse, not a new panel (DEC-216 Sec 1.2)
+### Decision — dashboard reuse, not a new panel
 
 `frontend/components/admin/AuditPanel.tsx` already renders two distinct feeds — a permanent
-events table and a separately-labelled "TELEMETRY · SOFT SIGNAL, NEVER A BLOCK" box — built by
-an earlier block for a different signal (admin-action bursts) but already generic over
-whatever `GET /admin/audit/events` returns. `EVENT_INJECTION_DETECTED` rows appear in the
-existing events table (the incidents feed) with zero frontend change; `api/admin.py`'s new
+events table and a separately-labelled "TELEMETRY · SOFT SIGNAL, NEVER A BLOCK" box — built
+for a different signal (admin-action bursts) but already generic over whatever `GET
+/admin/audit/events` returns. `EVENT_INJECTION_DETECTED` rows appear in the existing events
+table (the incidents feed) with zero frontend change; `api/admin.py`'s new
 `_injection_detector_telemetry` appends one more entry to the SAME `telemetry` list (an
 in-process Prometheus counter total, soft and approximate — see its own docstring for why a
 multi-worker deployment would undercount, a disclosed limitation of reading an in-process
 `CollectorRegistry`, never multiprocess-aggregated). No new admin component was needed or
-built — DEC-201's "reuse the existing panel pattern" precedent, already established for this
-exact panel, applied again.
+built — the existing panel's own "reuse the existing panel pattern" precedent applied again.
 
 ### Self-reported boundaries (written at design time, not discovered later)
 

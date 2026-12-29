@@ -807,13 +807,13 @@ def _admin_action_telemetry(session: Session) -> list[AdminAlertOut]:
     ]
 
 
-# DEC-213/216 (block injection-detector, layer-4): the injection detector's own soft signal
-# -- "raw detector scores, benign down-ranks, soft-signal counts" (DEC-216 Sec 1.2's own
-# dashboard wording) -- appended to the SAME `telemetry` list `_admin_action_telemetry`
+# The injection detector's own soft signal -- raw detector scores, benign down-ranks,
+# soft-signal counts -- appended to the SAME `telemetry` list `_admin_action_telemetry`
 # already populates, so the panel's existing "TELEMETRY -- SOFT SIGNAL, NEVER A BLOCK" box
-# shows both with no new frontend component (DEC-201 mockup style: reuse, don't invent).
-# A high-confidence hit is a DIFFERENT tier (an incident, `audit.EVENT_INJECTION_DETECTED`
-# row, already in the events table above it) -- never double-counted here.
+# shows both with no new frontend component (reuse the existing panel pattern, don't invent
+# a new one). A high-confidence hit is a DIFFERENT tier (an incident,
+# `audit.EVENT_INJECTION_DETECTED` row, already in the events table above it) -- never
+# double-counted here.
 def _injection_detector_telemetry() -> list[AdminAlertOut]:
     """Best-effort, in-process only (Prometheus `CollectorRegistry`, never multiprocess-
     aggregated) -- see :func:`rag_app.metrics.injection_signal_count`'s own docstring for

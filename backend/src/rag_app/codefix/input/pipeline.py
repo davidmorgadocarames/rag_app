@@ -6,17 +6,16 @@ a local variable. Its return value, :class:`CodeInputResult`, never carries the 
 only the redacted snippet, the detected language, which secret categories (if any) were
 redacted, a user-facing warning, and the already-wrapped-as-untrusted-data prompt text.
 
-DEC-213/216 (block injection-detector): the redacted snippet is also scored by
-:func:`rag_app.injection_detector.score`, the SAME generic function ``generation.py``/
-``agents/tools.py`` use -- never a second regex set here. FLAGS only, never refuses: a code
-comment or string literal can legitimately contain an imperative-shaped phrase as PART OF
-the code's own logic (e.g. a parser's own `"ignore previous line"` sentinel) -- refusing to
-accept the snippet on a hit would reject exactly that legitimate case, the same corpus-text
-risk ``chunk_injection_eval``'s own ADR names. A hit instead sets ``injection_flagged``/
+The redacted snippet is also scored by :func:`rag_app.injection_detector.score`, the SAME
+generic function ``generation.py``/``agents/tools.py`` use -- never a second regex set here.
+FLAGS only, never refuses: a code comment or string literal can legitimately contain an
+imperative-shaped phrase as PART OF the code's own logic (e.g. a parser's own
+`"ignore previous line"` sentinel) -- refusing to accept the snippet on a hit would reject
+exactly that legitimate case, the same corpus-text risk this project's measurement work on
+indirect injection already names. A hit instead sets ``injection_flagged``/
 ``injection_high_confidence``/``injection_categories`` on the result (consumed by the
-fix-agent block that calls this, 20.2, not built here -- X13 dormant until that caller
-exists) and adds a user-facing warning, same discipline as the existing secret-redaction
-warning above."""
+fix-agent caller named above, not built here -- dormant until that caller exists) and adds
+a user-facing warning, same discipline as the existing secret-redaction warning above."""
 
 from __future__ import annotations
 
@@ -51,8 +50,8 @@ class CodeInputResult:
     secret_categories: tuple[str, ...]
     warning: str | None
     wrapped_for_prompt: str
-    # DEC-213/216: the telemetry/incident bits from `rag_app.injection_detector.score`,
-    # never acted on here (flag-only, see the module docstring).
+    # The telemetry/incident bits from `rag_app.injection_detector.score`, never acted on
+    # here (flag-only, see the module docstring).
     injection_flagged: bool = False
     injection_high_confidence: bool = False
     injection_categories: tuple[str, ...] = ()

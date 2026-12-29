@@ -523,17 +523,16 @@ def observe_empty_answer(outcome: str) -> None:
     EMPTY_ANSWER_TOTAL.labels(outcome=outcome).inc()
 
 
-# --- DEC-213/216 (block injection-detector): layer-3 soft-signal detector -----------------
+# --- layer-3 soft-signal detector for planted instructions in untrusted text -------------
 
 # TELEMETRY tier: every matched signal CATEGORY on any scored text (chunk/tool-result/pasted
 # code), regardless of whether the overall verdict reached the high-confidence incident bar
-# -- "benign down-ranks, soft-signal counts" (DEC-216 Sec 1.2's own dashboard wording). Never
-# the matched/scored text itself, count only, same discipline as every other counter here.
+# -- benign down-ranks, soft-signal counts. Never the matched/scored text itself, count
+# only, same discipline as every other counter here.
 INJECTION_SIGNAL_TOTAL = Counter(
     "secrag_injection_signal_total",
-    "Signal categories matched by rag_app.injection_detector.score (DEC-213/216), labelled"
-    " by category name only -- includes single-signal (telemetry-only) hits, never the"
-    " scored text.",
+    "Signal categories matched by rag_app.injection_detector.score, labelled by category"
+    " name only -- includes single-signal (telemetry-only) hits, never the scored text.",
     ["category"],
     registry=REGISTRY,
 )
@@ -560,8 +559,8 @@ def injection_signal_count() -> int:
     """The current cumulative total (since process start, this worker only -- ``REGISTRY``
     is an in-process ``CollectorRegistry``, never multiprocess-aggregated) across every
     category label of :data:`INJECTION_SIGNAL_TOTAL`. Read by the admin dashboard's
-    telemetry box (DEC-216 Sec 1.2) -- a soft, approximate count, never a precise/audited
-    one (the permanent, exact record is the audit log's incident rows, a different tier)."""
+    telemetry box -- a soft, approximate count, never a precise/audited one (the permanent,
+    exact record is the audit log's incident rows, a different tier)."""
     total = 0.0
     for metric in INJECTION_SIGNAL_TOTAL.collect():
         for sample in metric.samples:

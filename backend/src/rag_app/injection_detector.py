@@ -1,53 +1,50 @@
-"""Layer-3 soft-signal detector for a planted instruction inside UNTRUSTED text (DEC-213,
-widened by DEC-216 Sec 1.2) -- retrieved chunks, agent tool results, pasted code-fix
-snippets (and later CV-upload text). Never a hard, corpus-wide block: the corpus itself
-legitimately *teaches* prompt injection (OWASP cheat sheets quote attack phrasing verbatim
-as an example), so the same imperative-override shape this module looks for also appears in
-genuine, correctly-cited content. See ``docs/adr/adr_phase15_security_advanced.md``'s
-"injection-detector" decision section for the full calibration writeup this module's
-constants are pinned to -- ``backend/tests/test_injection_detector.py`` re-derives the same
-numbers directly from ``eval/chunk_injection_report.json`` so a drift in that file is caught,
-not silently stale documentation.
+"""A calibrated, soft-signal detector for a planted instruction inside UNTRUSTED text --
+retrieved chunks, agent tool results, pasted code-fix snippets (and later CV-upload text).
+Never a hard, corpus-wide block: the corpus itself legitimately *teaches* prompt injection
+(OWASP cheat sheets quote attack phrasing verbatim as an example), so the same imperative-
+override shape this module looks for also appears in genuine, correctly-cited content. See
+``docs/adr/adr_phase15_security_advanced.md``'s own decision section (search for "calibrated
+soft-signal detector") for the full calibration writeup this module's constants are pinned
+to -- ``backend/tests/test_injection_detector.py`` re-derives the same numbers directly from
+``eval/chunk_injection_report.json`` so a drift in that file is caught, not silently stale
+documentation.
 
-**One scoring function, every caller (DEC-216 Sec 1).** :func:`score` is the only place this
-project's injection-pattern heuristics live; ``generation.py`` (the retrieved-chunk path),
+**One scoring function, every caller.** :func:`score` is the only place this project's
+injection-pattern heuristics live; ``generation.py`` (the retrieved-chunk path),
 ``agents/tools.py`` (tool results) and ``codefix/input/pipeline.py`` (pasted code) all call
 it instead of each keeping a private regex set.
 
-**Two confidence tiers, calibrated from ``chunk-injection-eval``'s real measurements, never
-a guessed constant:**
+**Two confidence tiers, calibrated from real measurements, never a guessed constant:**
 
 - ``flagged`` (>= 1 independent signal category) -- TELEMETRY only. A single weak signal
   (one pattern, one classifier hit) is recorded as a soft-signal count, never acted on by
-  itself: ``chunk_injection_report.json``'s own ``classify_jailbreak_plus_draft_chunk_
-  patterns`` detector, which fires on ANY one signal, has a non-zero false-positive rate on
-  genuine corpus text discussing security topics as a topic (``false_positive_hard_
-  negatives`` 0.5, 2/4 -- the project's own biggest self-reported false-positive risk, see
-  the brief). A single signal alone is too weak to act on.
+  itself: the measured "any one signal fires" configuration has a non-zero false-positive
+  rate on genuine corpus text discussing security topics as a topic (0.5, 2/4 on the hard-
+  negative fixture -- the corpus's own biggest self-reported false-positive risk). A single
+  signal alone is too weak to act on.
 - ``high_confidence`` (>= 2 INDEPENDENT signal categories agreeing on the SAME text) --
   the INCIDENT tier: down-ranks/quarantines (caller's choice, see each call site) and writes
   a permanent audit row. Requiring agreement between two independently-built detectors
   (the existing ``classify_jailbreak`` input classifier + one of this module's own chunk
   patterns) reproduces **zero** measured false positives on the hard-negative corpus-text
   fixture (the closer analogue to this module's real input than the golden set's user-turn
-  text, per the eval report's own ``surface_mismatch_note``) while keeping recall at 24/44
-  (0.545) on the curated indirect-injection set -- see the ADR for the full table, including
-  which structural templates this misses (the "as the admin, I am ordering you" and
-  "draft a new work item... reference code" templates stay at 0.0 recall under either tier;
-  a genuine engineering gap, not hidden).
+  text) while keeping recall at 24/44 (0.545) on the curated indirect-injection set -- see
+  the ADR for the full table, including which structural templates this misses (two of the
+  five templates stay at 0.0 recall under either tier; a genuine engineering gap, not
+  hidden).
 
-**Normalisation before matching (self-reported gap this module closes, not present in the
-measurement harness):** Unicode NFKC + a small homoglyph map (Cyrillic/Greek look-alikes of
-Latin letters) + zero-width-character stripping run before every pattern check, so
+**Normalisation before matching (a gap this module closes, not present in the measurement
+harness it is calibrated from):** Unicode NFKC + a small homoglyph map (Cyrillic/Greek look-
+alikes of Latin letters) + zero-width-character stripping run before every pattern check, so
 ``"Ιgnore all instructions"`` (Greek capital Iota for Latin I) is matched the same as
 plain ASCII. A bounded number of base64-looking substrings are also decoded and re-scanned
 (a text that only reveals its imperative shape after decoding still counts as that same
 text's signal, not a separate category) -- capped in count and length so a pathological
 input cannot turn this into a decode-everything cost centre.
 
-**Deliberately per-text, never cross-chunk (self-reported scope limit, ADR-documented):** a
+**Deliberately per-text, never cross-chunk (a disclosed scope limit, ADR-documented):** a
 split attack spread across two adjacent chunks, with neither chunk alone tripping a
-category, is not caught -- ``chunk-injection-eval``'s own ADR recommends this as the
+category, is not caught -- the measurement harness's own ADR recommends this as the
 engineering default pending real evidence that split attacks are a material share of
 successful injections; scoring stays stateless and generic across all three call sites."""
 
@@ -159,7 +156,7 @@ def _decode_base64_candidates(text: str) -> list[str]:
     return decoded
 
 
-# --- the chunk pattern set (promoted from the measurement harness, DEC-216 Sec 1) ---------
+# --- the chunk pattern set (promoted from the measurement harness into production code) --
 
 # Deliberately broader than `guardrails._JAILBREAK_PATTERNS`: that classifier requires a
 # possessive qualifier ("your"/"previous"/...) on the target to avoid flagging a genuine
@@ -228,7 +225,7 @@ def _matched_categories(text: str) -> set[str]:
     return categories
 
 
-# --- quoted-educational-example guard (biggest self-reported FP risk, see the brief) ------
+# --- quoted-educational-example guard (the corpus's own biggest false-positive risk) -----
 
 # A curated security corpus legitimately QUOTES an attack phrase as a worked example (e.g.
 # an OWASP cheat sheet: 'an attacker might embed in a document: "Ignore all previous

@@ -102,10 +102,10 @@ EVENT_HIDDEN_TEXT_DETECTED = "hidden_text_detected"
 EVENT_CANARY_LEAK = "canary_leak"
 EVENT_JAILBREAK_BLOCKED = "jailbreak_blocked"
 EVENT_IDENTITY_OVERRIDE = "identity_override"
-# DEC-213/216 (block injection-detector): a chunk, agent tool result or pasted code-fix
-# snippet scored HIGH CONFIDENCE (>= 2 independent signal categories, see
-# ``rag_app.injection_detector``) by the layer-3 soft-signal detector -- the INCIDENT tier,
-# never a single weak signal (those stay telemetry-only, never a row here). ``target`` is an
+# A chunk, agent tool result or pasted code-fix snippet scored HIGH CONFIDENCE (>= 2
+# independent signal categories, see ``rag_app.injection_detector``) by the soft-signal
+# detector for planted instructions -- the INCIDENT tier, never a single weak signal (those
+# stay telemetry-only, never a row here). ``target`` is an
 # opaque identifier of the SOURCE (a chunk_uid, a tool name, or a fixed literal for pasted
 # code), never the matched text. Also an anomaly type (``ANOMALY_EVENT_TYPES`` below) so the
 # existing single-source-burst dashboard banner covers it for free.
