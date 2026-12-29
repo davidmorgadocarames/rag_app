@@ -1,9 +1,9 @@
-"""Role capability setting: ``ROLE=api|worker|all``.
+"""Role capability setting: ``SECRAG_ROLE=api|worker|all``.
 
 One image runs in one of three capability modes, chosen by a plain environment variable
-(``ROLE``), never by an "am I on Azure/k8s/Docker" branch -- the SAME code path handles
+(``SECRAG_ROLE``), never by an "am I on Azure/k8s/Docker" branch -- the SAME code path handles
 every deployment target (X12). ``all`` is the default: a single small Docker install (or
-any process that does not set ``ROLE`` at all) runs both the HTTP API and the background
+any process that does not set ``SECRAG_ROLE`` at all) runs both the HTTP API and the background
 job worker loop in the one process, exactly like today, so leaving the variable unset is
 never a behaviour change for an existing install.
 
@@ -22,15 +22,15 @@ Role = Literal["api", "worker", "all"]
 
 _VALID_ROLES: Final[frozenset[str]] = frozenset({"api", "worker", "all"})
 _DEFAULT_ROLE: Final[Role] = "all"
-_ENV_VAR: Final[str] = "ROLE"
+_ENV_VAR: Final[str] = "SECRAG_ROLE"
 
 
 class InvalidRoleError(ValueError):
-    """Raised when ``ROLE`` is set to anything other than ``api``, ``worker`` or ``all``."""
+    """Raised when ``SECRAG_ROLE`` is set to anything other than ``api``, ``worker`` or ``all``."""
 
 
 def get_role(env: dict[str, str] | None = None) -> Role:
-    """Reads and validates the ``ROLE`` env var. Unset or empty -> ``"all"`` (the previous,
+    """Reads and validates the ``SECRAG_ROLE`` env var. Unset or empty -> ``"all"`` (the previous,
     only behaviour, kept as the default so nothing changes for an install that never sets
     this variable). Any other value raises :class:`InvalidRoleError` -- fail fast at
     startup rather than silently running the wrong capability set."""

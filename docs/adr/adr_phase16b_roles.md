@@ -1,4 +1,4 @@
-# ADR: Role capability split in code (ROLE=api|worker|all)
+# ADR: Role capability split in code (SECRAG_ROLE=api|worker|all)
 
 ## Status
 
@@ -16,12 +16,12 @@ second queue mechanism.
 
 ## Decision
 
-- One container image, one capability setting: `ROLE=api|worker|all` (`rag_app.settings.
+- One container image, one capability setting: `SECRAG_ROLE=api|worker|all` (`rag_app.settings.
   roles.get_role`), default `all`. No "am I on Azure/k8s" branch anywhere — every target
   (Azure, Docker, k3d) uses the same env var; Azure and small Docker installs simply always
   set (or leave unset, defaulting to) `all`.
 - `api` mounts the HTTP app only; `worker` runs only `rag_app.jobs.worker.run_worker_loop`;
-  `all` does both in the same process (today's unchanged behaviour when `ROLE` is unset).
+  `all` does both in the same process (today's unchanged behaviour when `SECRAG_ROLE` is unset).
 - Chat generation becomes a `chat_generation` job kind on the existing generic job queue: the
   API enqueues a job instead of spawning an in-process thread (`rag_app.api.features.
   stream_v2`'s current `threading.Thread` call), and streams the answer from the
@@ -49,18 +49,22 @@ finished:
    `rag_app.jobs.worker`, and the API-side switch from an in-process thread to an enqueue
    call are the remaining, larger piece of work ("a worker killed mid-answer leads to the
    lease expiring, then the task is retried or marked failed, never duplicated text").
-   Until that lands, `ROLE=worker` has nothing of its own to claim yet — chat generation
-   still runs exactly as before, in the API process's own thread, regardless of `ROLE`.
+   Until that lands, `SECRAG_ROLE=worker` has nothing of its own to claim yet — chat generation
+   still runs exactly as before, in the API process's own thread, regardless of `SECRAG_ROLE`.
 2. **Nothing calls `rag_app.roles.registry.record_heartbeat` yet.** The table and the
    upsert/read primitives exist and are tested against a real database, but no process
    entrypoint ticks it periodically. The still-dormant admin/observability features that
    will read `active_roles()` are separate, later pieces of work anyway.
-3. **`ROLE` is not yet read by any entrypoint** (`rag_app.main`/the uvicorn/worker launch
+3. **`SECRAG_ROLE` is not yet read by any entrypoint** (`rag_app.main`/the uvicorn/worker launch
    scripts) — `get_role()`/`runs_api()`/`runs_worker()` exist and are unit-tested, but no
-   code calls them to actually gate which parts of the process start. Setting `ROLE=api` or
-   `ROLE=worker` today has no effect.
+   code calls them to actually gate which parts of the process start. Setting `SECRAG_ROLE=api` or
+   `SECRAG_ROLE=worker` today has no effect.
 4. **The deployment-manifest side (worker Deployment, compose role file, per-role memory
    measurement) is separate, later work that depends on this one.**
+5. **The `models`/`hardware` JSON payloads are not key-whitelisted yet.** `record_heartbeat`
+   stores whatever dict it is given; restricting them to a fixed set of keys belongs with the
+   entrypoint wiring that first produces real payloads, so the whitelist matches what is
+   actually sent.
 
 ## Consequences
 

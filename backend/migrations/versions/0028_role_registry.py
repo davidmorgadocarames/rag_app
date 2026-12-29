@@ -10,7 +10,7 @@ merge may renumber this file onto a new head -- never done by hand ahead of that
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
 previous image never reads or writes it.
 
-**Why.** Each role instance (`ROLE=api|worker|all`, `rag_app.settings.roles`)
+**Why.** Each role instance (`SECRAG_ROLE=api|worker|all`, `rag_app.settings.roles`)
 periodically heartbeats `{role, version, model(s), declared hardware}` to this small
 registry table, read later by still-dormant admin/observability features. One row per
 running PROCESS (`instance_id`, generated once at process startup, never reused across a
@@ -57,10 +57,10 @@ ROLE_REGISTRY_TABLE = """
         last_seen_at timestamptz NOT NULL DEFAULT now()
     )"""
 
-# Readers (admin panel, topology map) filter by `role` and by a `last_seen_at` staleness
-# cutoff -- both columns are queried together, never `role` alone (a handful of rows total
-# makes a composite index unnecessary in practice, but this keeps the staleness scan cheap
-# as the instance count grows with worker replicas).
+# Readers (admin panel, topology map) filter by a `last_seen_at` staleness cutoff, then
+# group/sort by `role` in the result. A single-column index on `last_seen_at` keeps that
+# staleness scan cheap as the instance count grows with worker replicas; `role` is not
+# indexed (a handful of distinct values over a handful of rows).
 ROLE_REGISTRY_INDEX = (
     "CREATE INDEX ix_role_heartbeats_last_seen_at ON role_heartbeats (last_seen_at)"
 )

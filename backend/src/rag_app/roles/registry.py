@@ -89,7 +89,12 @@ def record_heartbeat(
 def active_roles(session: Session, stale_after: dt.timedelta) -> list[RoleHeartbeat]:
     """Every instance whose ``last_seen_at`` is within ``stale_after`` of now -- a process
     that stopped heartbeating (crashed, or was scaled down) simply ages out of this list on
-    its own; nothing deletes its row (see migration 0028's docstring)."""
+    its own; nothing deletes its row (see migration 0028's docstring).
+
+    ``stale_after`` must be positive: zero or a negative window would silently return an
+    empty list (or rows from the future), hiding a caller bug as "no instances running"."""
+    if stale_after <= dt.timedelta(0):
+        raise ValueError(f"stale_after must be positive, got {stale_after!r}")
     rows = session.execute(
         text(
             """
