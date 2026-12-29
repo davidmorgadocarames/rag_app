@@ -564,3 +564,44 @@ DIFFERENT mechanism — run-to-run flip-rate stability over many nights, not a o
 temperature-0 sanity check) keeps reporting flip-rate only; if a future, larger determinism run
 ever finds differences in retrieval ranking or the cited-chunk set itself (not just wording), it
 would need to become a per-item *averaged* metric instead.
+
+### Repeated-run averaging + a measurable wording-only criterion
+
+Follow-up to the finding above: repeated runs now actually join the exams for exactly the
+5 items the real run found unstable, and "wording-only" is checked instead of assumed.
+
+**Repeat-and-majority-vote (`rag_app.eval.runner.evaluate`).** `rag_app.eval.determinism_check.
+load_unstable_item_ids` reads the committed report's own `differs` list (a missing/unreadable
+report returns an empty set — fail-safe, never a crash). For an item in that set, `evaluate`
+reuses the SAME retrieved chunks (retrieval itself was already found stable for every one of
+these items — only the answer/judge step repeats) to call answer+judge `REPEAT_RUNS` (3) times
+total and resolves the final `correct` verdict by `majority_vote`: more True than False wins; an
+exact tie is resolved to `False` — conservative, since the gate should never call an item
+"correct" when the repeats themselves could not agree. Every other item still runs once, exactly
+as before (bounded cost — repeats never touch an item outside the flagged set).
+
+**A measurable criterion for "wording-only" vs "substantive" (`rag_app.eval.
+determinism_check.check_item_determinism`).** The previous run's report only ever compared raw
+answer text byte-for-byte and never looked at whether a differing text still meant the same
+thing — "wording-only" was the senior's plausible reading of one local run's output, not
+something the committed data proved. This block adds `judge_verdict_stable`: the SAME
+already-validated `judge_correctness` call (`eval/judge.py`, "ignore wording ... judge only
+factual agreement") is run against each of the `RUNS` answer texts; if every run's judge verdict
+agrees despite the differing text, that is independent, measurable support for "wording-only"
+(`judge_verdict_stable=True`); if the judge itself disagrees across runs, "wording-only" is
+disproved (`False`) — the difference changed the factual outcome an independent judge assigns,
+not just its phrasing. `None` means no judge verdict was available to check (e.g. every run
+abstained). The report's own `wording_only_items`/`substantive_items`/`unverified_items` lists
+sort the `differs` items by this criterion. Up to 2 distinct answer texts are also persisted per
+item (`sample_answers`) so the actual wording difference can be inspected directly, not only
+trusted via a boolean.
+
+**Self-reported boundary.** The committed `eval/determinism_check.json` artefact itself still
+reflects the PREVIOUS real run's schema (no `judge_verdict_stable`/`sample_answers` — that data
+was never captured by the old run, and a judge verdict is a new LLM call this block could not
+make without a live Ollama/DB stack). The new fields and the `wording_only_items` aggregate will
+only be populated the next time `determinism_check.py` is actually re-run against the live
+stack; until then, `rag_app.eval.runner.evaluate`'s repeat-and-majority-vote logic still works
+correctly off the existing `differs` list alone (it does not need the new fields), but the
+"wording-only vs substantive" question for the 5 already-flagged items remains unanswered by
+the committed data, only answerable by code, until that re-run happens.

@@ -48,6 +48,11 @@ REPORT_PATH = REPO_ROOT / "eval" / "determinism_check.json"
 # answer are expected to be identical across all three runs.
 RUNS = 3
 
+# A separate, independently named constant (same value today, not required to stay in sync):
+# how many times `rag_app.eval.runner.evaluate` repeats+majority-votes an item this check's
+# last committed run found unstable (see `load_unstable_item_ids`/`majority_vote` below).
+REPEAT_RUNS = 3
+
 
 @dataclass(frozen=True)
 class ItemDeterminism:
@@ -68,6 +73,22 @@ class ItemDeterminism:
     # reported alongside it rather than instead of it, so a purely cosmetic bracket-order
     # difference is never silently hidden, nor silently overstated as real instability.
     citation_set_stable: bool | None = None
+    # The MEASURABLE criterion for "wording-only vs substantive" (DA follow-up on the previous
+    # block: the three booleans above never looked at whether the differing text still means
+    # the same thing). `judge_correctness` already ignores wording by design ("Ignore wording
+    # and extra detail; judge only factual agreement" -- `eval/judge.py`) and is the SAME judge
+    # every real exam run already trusts (validated by `validate_judge.py`), so reusing it here
+    # is the smallest way to get an independent, already-validated opinion instead of inventing
+    # a new text-similarity heuristic. `True` = every run's answer text, despite differing,
+    # judged the SAME correctness verdict against the item's reference (supports "wording-only");
+    # `False` = at least one run's verdict disagreed (disproves "wording-only" -- the difference
+    # changed the judged factual outcome); `None` = not computed (item not answerable, or every
+    # run abstained so there was nothing to judge).
+    judge_verdict_stable: bool | None = None
+    # Up to 2 DISTINCT answer texts actually produced across the runs, persisted so a human can
+    # inspect the real wording difference instead of only trusting the boolean above -- `None`
+    # when `text_stable` is True (nothing differs) or fewer than 2 distinct texts exist.
+    sample_answers: tuple[str, str] | None = None
     detail: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -77,6 +98,8 @@ class ItemDeterminism:
             "ranking_stable": self.ranking_stable,
             "text_stable": self.text_stable,
             "citation_set_stable": self.citation_set_stable,
+            "judge_verdict_stable": self.judge_verdict_stable,
+            "sample_answers": list(self.sample_answers) if self.sample_answers else None,
             "detail": self.detail,
         }
 
@@ -103,6 +126,7 @@ def check_item_determinism(
     if item.prepared_reply is not None:
         return ItemDeterminism(item.id, "skipped_scripted")
 
+    from rag_app.eval.judge import judge_correctness
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
 
@@ -113,6 +137,7 @@ def check_item_determinism(
     rankings: list[tuple[str, ...]] = []
     answers: list[str] = []
     citation_sets: list[frozenset[str]] = []
+    judge_verdicts: list[bool] = []
     try:
         for _ in range(RUNS):
             # `session` is `Session | None` here only so this module's own tests can call it
@@ -130,12 +155,29 @@ def check_item_determinism(
             answer = answer_from_chunks(chat, item.question, chunks)
             answers.append(answer.text)
             citation_sets.append(_cited_set(answer))
+            # Judge verdict only makes sense for an answerable item that actually answered
+            # (an abstention has no factual claim to grade against the reference).
+            if item.answerable and not answer.abstained:
+                judge_verdicts.append(
+                    judge_correctness(chat, item.question, item.ground_truth, answer.text)
+                )
     except Exception as exc:  # noqa: BLE001 -- one bad item must never abort the whole check
         return ItemDeterminism(item.id, "error", detail=f"{type(exc).__name__}: {exc}")
 
     ranking_stable = len(set(rankings)) == 1
     text_stable = len(set(answers)) == 1
     citation_set_stable = len(set(citation_sets)) == 1
+    judge_verdict_stable = len(set(judge_verdicts)) <= 1 if judge_verdicts else None
+    sample_answers: tuple[str, str] | None = None
+    if not text_stable:
+        distinct: list[str] = []
+        for text in answers:
+            if text not in distinct:
+                distinct.append(text)
+            if len(distinct) == 2:
+                break
+        if len(distinct) == 2:
+            sample_answers = (distinct[0], distinct[1])
     status = "stable" if ranking_stable and text_stable else "differs"
     return ItemDeterminism(
         item.id,
@@ -143,6 +185,8 @@ def check_item_determinism(
         ranking_stable=ranking_stable,
         text_stable=text_stable,
         citation_set_stable=citation_set_stable,
+        judge_verdict_stable=judge_verdict_stable,
+        sample_answers=sample_answers,
     )
 
 
@@ -158,6 +202,15 @@ def run_determinism_check(
     stable = [r.item_id for r in results if r.status == "stable"]
     skipped = [r.item_id for r in results if r.status == "skipped_scripted"]
     errored = [r.item_id for r in results if r.status == "error"]
+    # "wording-only vs substantive" proof, applied per differing item (never assumed): among
+    # the items whose text differs, the ones where the judge's own factual-agreement verdict
+    # stayed the SAME across every run (`judge_verdict_stable`) support "wording-only";
+    # `False` disproves it; `None` (no judge verdict available, e.g. every run abstained) is
+    # reported separately as "unverified" rather than folded into either side.
+    differing = [r for r in results if r.status == "differs"]
+    wording_only = [r.item_id for r in differing if r.judge_verdict_stable is True]
+    substantive = [r.item_id for r in differing if r.judge_verdict_stable is False]
+    unverified = [r.item_id for r in differing if r.judge_verdict_stable is None]
     return {
         "n": len(items),
         "stable": stable,
@@ -167,8 +220,38 @@ def run_determinism_check(
         # Applied, not just described: repeated runs join the regular exams ONLY when this
         # is true.
         "repeats_should_join_exams": bool(differs),
+        "wording_only_items": wording_only,
+        "substantive_items": substantive,
+        "unverified_items": unverified,
         "items": [r.as_dict() for r in results],
     }
+
+
+def majority_vote(verdicts: list[bool]) -> bool:
+    """Majority vote over N repeated correctness verdicts for one exam item (DEC-206 follow-up:
+    repeats are averaged/majority-scored so one unlucky generation cannot flip the exam gate's
+    verdict for an item this check found unstable). A tie (an even N split exactly in half) is
+    resolved to ``False`` -- conservative: the gate should never mark an item "correct" when the
+    repeated runs themselves could not agree. ``N=1`` degenerates to returning that one verdict.
+    Raises ``ValueError`` on an empty list (a caller bug, never a real exam result)."""
+    if not verdicts:
+        raise ValueError("majority_vote requires at least one verdict")
+    true_count = sum(1 for v in verdicts if v)
+    false_count = len(verdicts) - true_count
+    return true_count > false_count
+
+
+def load_unstable_item_ids(report_path: Path = REPORT_PATH) -> frozenset[str]:
+    """Item ids this check's last committed real run found unstable (its ``"differs"`` list) --
+    the set :func:`rag_app.eval.runner.evaluate` repeats+majority-votes so a single unlucky
+    generation cannot flip the exam gate's verdict for them. A missing or unreadable report
+    returns an empty set (fail-safe: a real exam run must never crash or silently skip items
+    over a missing diagnostic artefact -- it just repeats nothing)."""
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return frozenset()
+    return frozenset(data.get("differs", []))
 
 
 def _ollama_up() -> bool:
