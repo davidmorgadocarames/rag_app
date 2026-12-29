@@ -484,6 +484,80 @@ def test_objlock_job_is_a_one_shot_container_never_started_by_bare_up(
     assert job["image"] == jobs_pin
 
 
+def test_backup_store_env_never_forces_compose_wide_interpolation(backup_services: dict) -> None:
+    """`backup-store`'s `environment:` used to be
+    `${VAR:?message}` for all four keys (admin included). Compose v2 interpolates the WHOLE
+    file -- every service's `environment:`/`${...}` -- before it even looks at which service
+    was asked for, so `docker compose run objlock-job ...` (push.sh/drill.sh, write pair
+    only) aborted on the missing admin pair, and `init_bucket.sh` (admin pair only) aborted
+    the other way round. Fixed: bare env names here (Compose only forwards what the host
+    has); the real "all four required" check moved into the service's own startup shell
+    (`command:`, verified by the next test)."""
+    env = backup_services["backup-store"]["environment"]
+    assert env == [
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY",
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID",
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY",
+    ]
+    for entry in env:
+        assert "${" not in entry, f"{entry} must be a bare name, not a compose-interpolated one"
+
+
+def test_backup_store_command_validates_all_four_keys_itself(backup_services: dict) -> None:
+    command = "\n".join(backup_services["backup-store"]["command"])
+    for var in (
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY",
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID",
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY",
+    ):
+        assert f'"$${{{var}:?' in command, f"missing an in-shell required check for {var}"
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
+def test_push_and_drill_run_with_the_write_identity_alone_live() -> None:
+    """Live proof: `docker compose ... config` must succeed with ONLY the write pair set
+    (push.sh/drill.sh's own documented env) and, separately, with ONLY the admin pair set
+    (init_bucket.sh's own documented env) -- never both required together. No state change
+    (`config`, not `up`)."""
+    write_only = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("BACKUP_OBJLOCK_ADMIN")},
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": "e2e-writer",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "e2e-writer-secret",
+    }
+    write_only.pop("BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID", None)
+    write_only.pop("BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY", None)
+    proc = subprocess.run(
+        ["docker", "compose", "-f", str(BACKUP_COMPOSE), "config", "--services"],
+        env=write_only,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    admin_only = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("BACKUP_OBJLOCK_") or k.startswith("BACKUP_OBJLOCK_ADMIN")
+        },
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": "e2e-admin",
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": "e2e-admin-secret",
+    }
+    admin_only.pop("BACKUP_OBJLOCK_ACCESS_KEY_ID", None)
+    admin_only.pop("BACKUP_OBJLOCK_SECRET_ACCESS_KEY", None)
+    proc2 = subprocess.run(
+        ["docker", "compose", "-f", str(BACKUP_COMPOSE), "config", "--services"],
+        env=admin_only,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+
+
 def test_backup_scripts_never_put_the_credential_value_on_the_docker_compose_run_argv() -> None:
     """DA-backup-jobs-in-net-1 (blocker): `-e NAME=value` puts the secret in THIS process's own
     argv, visible to any other user on the host via `ps` -- a regression vs. the pre-DEC-150
@@ -668,29 +742,49 @@ def test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_
 
 @pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
 def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Path) -> None:
-    """DEC-150 (backup-jobs-in-net), proof (b): init-bucket -> push -> drill all run as
-    one-shot `docker compose run --rm objlock-job ...` containers on `backup-net` -- the exact
-    invocation shape push.sh/drill.sh/init_bucket.sh now use internally (see their own diffs)
-    -- and the full WORM lifecycle still works end to end with no host port at all."""
+    """Proof: init-bucket -> push -> drill ->
+    check-latest-backup all run as one-shot `docker compose run --rm
+    objlock-job ...` containers on `backup-net` -- the exact invocation shape push.sh/
+    drill.sh/init_bucket.sh now use internally (see their own diffs) -- and the full WORM
+    lifecycle still works end to end with no host port at all.
+
+    Live proof: `init-bucket` runs with ONLY the admin pair in the
+    calling process's own environment (no write pair at all); `push`/`drill`/
+    `check-latest-backup` run with ONLY the write pair (no admin pair at all) -- exactly what
+    push.sh/drill.sh/init_bucket.sh themselves export, never both pairs together like the
+    pre-fix version of this test did (which hid the bug: compose used to require all four
+    keys for ANY `run objlock-job ...` because `backup-store`'s old `${VAR:?}` environment
+    forced a file-wide interpolation failure)."""
     project = f"secrag-objlockjob-{uuid.uuid4().hex[:8]}"
     bucket = "objlockjob-e2e-test"
     container = f"{project}-backup-store-1"
     write_access, write_secret = "e2e-writer", "e2e-writer-secret"
     admin_access, admin_secret = "e2e-admin", "e2e-admin-secret"
-    env = {
-        **os.environ,
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("BACKUP_OBJLOCK_")}
+    up_env = {
+        **base_env,
         "BACKUP_OBJLOCK_ACCESS_KEY_ID": write_access,
         "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": write_secret,
         "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": admin_access,
         "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": admin_secret,
     }
+    admin_only_env = {
+        **base_env,
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": admin_access,
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": admin_secret,
+    }
+    write_only_env = {
+        **base_env,
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": write_access,
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": write_secret,
+    }
     compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
 
-    def run_job(access_key: str, secret_key: str, *args: str):
+    def run_job(job_env: dict, access_key: str, secret_key: str, *args: str):
         # DA-backup-jobs-in-net-1: bare `-e NAME` (no `=value`), matching push.sh/drill.sh/
         # init_bucket.sh's own fix -- `docker compose run` forwards the value from THIS
         # process's own environment, never argv (no `ps` exposure of the credential).
-        job_env = {**env, "ACCESS_KEY_ID": access_key, "SECRET_ACCESS_KEY": secret_key}
+        call_env = {**job_env, "ACCESS_KEY_ID": access_key, "SECRET_ACCESS_KEY": secret_key}
         return subprocess.run(
             [
                 *compose_cmd,
@@ -703,7 +797,7 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
                 "SECRET_ACCESS_KEY",
                 *args,
             ],
-            env=job_env,
+            env=call_env,
             capture_output=True,
             text=True,
             timeout=30,
@@ -712,7 +806,7 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
     try:
         up = subprocess.run(
             [*compose_cmd, "up", "-d", "backup-store"],
-            env=env,
+            env=up_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -729,8 +823,9 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
             time.sleep(1)
         assert started, "backup-store did not start within 40s"
 
-        # init_bucket.sh's own invocation, via the ADMIN identity.
+        # init_bucket.sh's own invocation, via the ADMIN identity, admin-only env.
         init = run_job(
+            admin_only_env,
             admin_access,
             admin_secret,
             "objlock-job",
@@ -746,11 +841,15 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
         )
         assert init.returncode == 0, init.stderr
 
-        # push.sh's own invocation, via the WRITE identity, uploading a throwaway file bind-
-        # mounted at `run` time exactly like push.sh mounts the real dump.
-        dump = tmp_path / "dump.txt"
-        dump.write_text("throwaway content for this live proof, not a real database dump")
+        # push.sh's own invocation, via the WRITE identity, write-only env, uploading a
+        # throwaway file bind-mounted at `run` time exactly like push.sh mounts the real
+        # dump -- named and prefixed like a real backup (secrag-<ts>.dump.age, age header
+        # bytes) so M7's check-latest-backup below actually finds and validates it.
+        dump = tmp_path / "dump.age"
+        dump.write_bytes(b"age-encryption.org/v1\nthrowaway content for this live proof")
+        key = f"backups/secrag-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.dump.age"
         push = run_job(
+            write_only_env,
             write_access,
             write_secret,
             "-v",
@@ -764,13 +863,14 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
             "--file",
             "/dump.age",
             "--key",
-            "backups/dump.txt",
+            key,
         )
         assert push.returncode == 0, push.stderr
         assert push.stdout.strip(), "push did not print a version id"
 
-        # drill.sh's own invocation, via the WRITE identity.
+        # drill.sh's own invocation, via the WRITE identity, write-only env.
         drill = run_job(
+            write_only_env,
             write_access,
             write_secret,
             "objlock-job",
@@ -784,7 +884,27 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
         )
         assert drill.returncode == 0, drill.stderr
         assert "FAIL" not in drill.stdout
+
+        # The real backup pushed above is found, recent, locked and
+        # age-encrypted -- via the WRITE identity alone, write-only env. --expected-retention-
+        # days matches init-bucket's own --retention-days above: a real object locked for
+        # LESS than that would fail here too, not only "locked at all".
+        check = run_job(
+            write_only_env,
+            write_access,
+            write_secret,
+            "objlock-job",
+            "check-latest-backup",
+            "--endpoint",
+            "http://backup-store:8333",
+            "--bucket",
+            bucket,
+            "--expected-retention-days",
+            "1",
+        )
+        assert check.returncode == 0, check.stderr
+        assert "check-latest-backup: PASS" in check.stdout
     finally:
         subprocess.run(
-            [*compose_cmd, "down", "-v"], env=env, capture_output=True, text=True, timeout=60
+            [*compose_cmd, "down", "-v"], env=up_env, capture_output=True, text=True, timeout=60
         )

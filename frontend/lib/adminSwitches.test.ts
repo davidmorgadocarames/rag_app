@@ -51,8 +51,13 @@ test("switchModeTone: 'on' (engaged) is crit, every other mode is ok", () => {
 test("enforcedTone/enforcedLabel read the backend's own honest signal, never invert it", () => {
   assert.equal(enforcedTone(true), "ok");
   assert.equal(enforcedTone(false), "off");
-  assert.equal(enforcedLabel(true), "Enforced");
-  assert.equal(enforcedLabel(false), "Not yet enforced");
+  assert.equal(enforcedLabel(true, "chat"), "Enforced");
+  assert.equal(enforcedLabel(false, "agent_tools"), "Not yet enforced");
+});
+
+test("enforcedLabel: a rollout row's own enforced=false means 'ignored', never 'not yet enforced'", () => {
+  assert.equal(enforcedLabel(false, "rollout"), "Ignored — security control");
+  assert.equal(enforcedLabel(true, "rollout"), "Enforced");
 });
 
 test("expiryInputToIso: blank is no expiry, a real local value becomes a real ISO instant", () => {

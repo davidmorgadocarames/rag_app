@@ -58,6 +58,15 @@ Usage:
       -- never conflated with a confirmed "RETENTION DRIFT" (exit 1). Both still fail the drill
       (fail-closed), so the existing RestoreDrillFailed alert still fires either way; only the
       message/exit code tells an on-call responder which kind of failure they are looking at.
+  s3_objlock.py check-latest-backup --endpoint URL --bucket NAME [--prefix backups/] [--max-age-hours 26]
+      Unlike `drill` above (which proves the WORM layer with its OWN
+      disposable test object), this checks the REAL newest backup under --prefix with the
+      WRITE identity alone (no admin needed): its timestamped name (secrag-<ts>.dump.age,
+      scripts/db/backup.sh) is not older than --max-age-hours, HeadObject reports a non-zero
+      size, GetObjectRetention confirms it is still locked (COMPLIANCE/GOVERNANCE), and a
+      26-byte ranged GET confirms it starts with the age encryption header. Exits 1 and names
+      which check failed; never downloads the whole object. A full decrypt+restore stays
+      owner-only (R4-1).
   s3_objlock.py verify-credential-scope --endpoint URL --bucket NAME [--mode COMPLIANCE|GOVERNANCE]
       DA-16a-backup-2 fix: the first task's verification proved the LOCK holds against a plain
       DeleteObject; it never asked whether the SAME credential that writes backups (the one
@@ -196,6 +205,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -460,16 +470,34 @@ class S3Client:
                                    "(bucket is not versioned -- object lock needs versioning)")
         return version_id
 
-    def get_object_retention(self, bucket: str, key: str, version_id: str) -> str:
-        status, _h, body = self._request(
-            "GET", f"/{bucket}/{key}", {"retention": "", "versionId": version_id}, b"", {}
-        )
+    def get_object_retention(self, bucket: str, key: str,
+                              version_id: str | None = None) -> tuple[str, str | None]:
+        """`version_id=None` (used by `check-latest-backup`) omits the
+        `versionId` query param entirely -- GetObjectRetention then targets the bucket's
+        CURRENT (latest) version of `key`, same as a plain GetObject/HeadObject with no
+        version given. Every pre-existing caller still passes an explicit version_id.
+
+        Returns (mode, retain_until_iso); retain_until_iso is None only if the response had a
+        recognisable <Mode> but no <RetainUntilDate> at all (never observed against a real
+        S3/SeaweedFS server, but tolerated rather than failing a caller that only needs mode,
+        e.g. `drill`)."""
+        query = {"retention": ""}
+        if version_id is not None:
+            query["versionId"] = version_id
+        status, _h, body = self._request("GET", f"/{bucket}/{key}", query, b"", {})
         if status != 200:
             raise S3Error(status, body.decode(errors="replace"))
         text = body.decode(errors="replace")
         for mode in ("COMPLIANCE", "GOVERNANCE"):
             if f"<Mode>{mode}</Mode>" in text:
-                return mode
+                retain_until: str | None = None
+                tag = "<RetainUntilDate>"
+                start = text.find(tag)
+                if start != -1:
+                    end = text.find("</RetainUntilDate>", start)
+                    if end != -1:
+                        retain_until = text[start + len(tag):end]
+                return mode, retain_until
         raise S3Error(status, f"no recognisable <Mode> in retention response: {text[:200]}")
 
     def put_object_retention(self, bucket: str, key: str, version_id: str, mode: str,
@@ -512,22 +540,61 @@ class S3Client:
         )
         return status, body.decode(errors="replace")
 
-    def list_prefix(self, bucket: str, prefix: str) -> list[str]:
-        status, _h, body = self._request(
-            "GET", f"/{bucket}", {"list-type": "2", "prefix": prefix}, b"", {}
-        )
+    def head_object(self, bucket: str, key: str) -> dict[str, str]:
+        """HEAD on the bucket's CURRENT (latest) version -- never a
+        download -- used by `check-latest-backup` only for `content-length` (the real
+        backup's size)."""
+        status, headers, body = self._request("HEAD", f"/{bucket}/{key}", None, b"", {})
         if status != 200:
             raise S3Error(status, body.decode(errors="replace"))
-        text = body.decode(errors="replace")
-        keys = []
-        pos = 0
+        return headers
+
+    def get_object_head_bytes(self, bucket: str, key: str, length: int) -> bytes:
+        """A Range GET of the first `length` bytes of the bucket's
+        CURRENT (latest) version -- used only to confirm the object starts with the age
+        encryption header, never a full download of a real multi-GB dump."""
+        status, _h, body = self._request(
+            "GET", f"/{bucket}/{key}", None, b"", {"range": f"bytes=0-{length - 1}"}
+        )
+        if status not in (200, 206):
+            raise S3Error(status, body.decode(errors="replace"))
+        return body
+
+    def list_prefix(self, bucket: str, prefix: str) -> list[str]:
+        """ListObjectsV2 page size is capped at 1,000 keys by the S3 spec itself (confirmed
+        page-size default; a caller cannot raise it past 1,000 in one request) -- fix round:
+        follows `<IsTruncated>true</IsTruncated>` + `<NextContinuationToken>` until the
+        listing is complete, instead of silently returning only the first page. A prefix with
+        more than 1,000 objects used to make this method see only its first page (keys come
+        back lexicographically, i.e. oldest-first for the `secrag-<timestamp>...` naming
+        scheme), so `check-latest-backup`'s newest-backup pick could miss every object past the
+        first 1,000 and report a false "no recent backup" even though one exists."""
+        keys: list[str] = []
+        continuation_token: str | None = None
         while True:
-            start = text.find("<Key>", pos)
-            if start == -1:
+            query = {"list-type": "2", "prefix": prefix}
+            if continuation_token is not None:
+                query["continuation-token"] = continuation_token
+            status, _h, body = self._request("GET", f"/{bucket}", query, b"", {})
+            if status != 200:
+                raise S3Error(status, body.decode(errors="replace"))
+            text = body.decode(errors="replace")
+            pos = 0
+            while True:
+                start = text.find("<Key>", pos)
+                if start == -1:
+                    break
+                end = text.find("</Key>", start)
+                keys.append(text[start + 5:end])
+                pos = end
+            if "<IsTruncated>true</IsTruncated>" not in text:
                 break
-            end = text.find("</Key>", start)
-            keys.append(text[start + 5:end])
-            pos = end
+            tok_start = text.find("<NextContinuationToken>")
+            if tok_start == -1:
+                break  # truncated but no token given back -- nothing more this call can do
+            tok_start += len("<NextContinuationToken>")
+            tok_end = text.find("</NextContinuationToken>", tok_start)
+            continuation_token = text[tok_start:tok_end]
         return keys
 
 
@@ -696,8 +763,9 @@ def cmd_drill(args: argparse.Namespace) -> int:
         # 16a-backup-iam fix round 1 (DA finding 1): a DISTINCT exit code (2, not 1) and a
         # DISTINCT message for "could not verify" vs "confirmed drift" -- still fail-closed (the
         # drill still fails, so the existing RestoreDrillFailed alert
-        # (kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}) still fires and gets
-        # retried), but an on-call responder reading the Job's exit code/log line should not
+        # (deploy/prometheus/alerts/backup.yml's kube_cronjob_status_last_schedule_time vs
+        # kube_cronjob_status_last_successful_time rule) still fires and gets retried), but an
+        # on-call responder reading the Job's exit code/log line should not
         # chase a security-incident theory ("someone disabled WORM protection") for what may be
         # a transient network blip, a momentarily-wrong credential (403), or a server error
         # (500) -- see docs/BACKUP_RESTORE.md "16a-backup-iam".
@@ -748,7 +816,7 @@ def cmd_drill(args: argparse.Namespace) -> int:
     print(f"  ok: wrote {key} (version {version_id})")
 
     try:
-        mode = client.get_object_retention(args.bucket, key, version_id)
+        mode, _retain_until = client.get_object_retention(args.bucket, key, version_id)
     except S3Error as e:
         return fail(f"get_object_retention: the bucket's default retention did not apply -- {e}")
     if mode != args.mode:
@@ -788,6 +856,127 @@ def cmd_drill(args: argparse.Namespace) -> int:
               "awaiting a lifecycle sweep -- expected, not an error)")
 
     print("backup-objlock-drill: PASS")
+    return 0
+
+
+# `drill` above proves the WORM layer
+# itself works (its OWN disposable test object), never that a REAL backup
+# (`backups/secrag-<ts>.dump.age`) actually exists, is recent, is locked and is really an
+# age-encrypted file -- combined with a broken off-site push or a locked-down compose file, a
+# Docker install could show a green drill with no off-site backup at all. `check-latest-backup`
+# reads the real `backups/` prefix with the WRITE identity (the one push.sh/drill.sh already
+# use; no admin needed).
+_BACKUP_KEY_TS_RE = re.compile(r"secrag-(\d{8}T\d{6}Z)\.dump\.age$")
+AGE_HEADER_PREFIX = b"age-encryption.org/v1"
+
+
+def select_newest_backup_key(keys: list[str]) -> str | None:
+    """The timestamp embedded in the name (`scripts/db/backup.sh`'s `date -u
+    +%Y%m%dT%H%M%SZ`) sorts lexicographically exactly like it sorts chronologically -- no
+    need for a second round-trip (ListObjectVersions) just to read S3's own LastModified.
+    Keys with no parseable timestamp are ignored (never picked as "newest"), not fatal: an
+    operator could have put something else under the same prefix."""
+    candidates = [k for k in keys if _BACKUP_KEY_TS_RE.search(k)]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda k: _BACKUP_KEY_TS_RE.search(k).group(1))  # type: ignore[union-attr]
+
+
+def backup_key_timestamp(key: str) -> datetime.datetime:
+    m = _BACKUP_KEY_TS_RE.search(key)
+    if not m:
+        raise ValueError(f"{key!r} has no parseable secrag-<timestamp>.dump.age name")
+    return datetime.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
+
+
+def backup_key_age_hours(key: str, now: datetime.datetime) -> float:
+    return (now - backup_key_timestamp(key)).total_seconds() / 3600
+
+
+def parse_s3_retain_until(retain_until_iso: str) -> datetime.datetime:
+    """GetObjectRetention's <RetainUntilDate> comes back as plain
+    ``YYYY-MM-DDTHH:MM:SSZ`` (confirmed live against the pinned SeaweedFS build this project
+    uses -- the same format this script itself writes in `put_object_retention`), never with
+    fractional seconds."""
+    return datetime.datetime.strptime(retain_until_iso, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.UTC
+    )
+
+
+def cmd_check_latest_backup(args: argparse.Namespace) -> int:
+    client = _client_from_args(args)
+
+    def fail(msg: str) -> int:
+        print(f"check-latest-backup: FAIL -- {msg}", file=sys.stderr)
+        return 1
+
+    try:
+        keys = client.list_prefix(args.bucket, args.prefix)
+    except S3Error as e:
+        return fail(f"could not list {args.prefix!r}: {e}")
+    newest = select_newest_backup_key(keys)
+    if newest is None:
+        return fail(
+            f"no secrag-<timestamp>.dump.age object under {args.prefix!r} in bucket "
+            f"{args.bucket} -- there is no real off-site backup to check"
+        )
+
+    age_hours = backup_key_age_hours(newest, datetime.datetime.now(datetime.UTC))
+    if age_hours > args.max_age_hours:
+        return fail(
+            f"newest real backup {newest} is {age_hours:.1f}h old (> {args.max_age_hours}h) -- "
+            "the routine push is not landing off-site"
+        )
+
+    try:
+        headers = client.head_object(args.bucket, newest)
+    except S3Error as e:
+        return fail(f"HeadObject on {newest} failed: {e}")
+    size = int(headers.get("content-length") or "0")
+    if size <= 0:
+        return fail(f"{newest} has size {size} -- an empty/truncated object was uploaded")
+
+    try:
+        mode, retain_until_iso = client.get_object_retention(args.bucket, newest)
+    except S3Error as e:
+        return fail(f"GetObjectRetention on {newest} failed -- it may not be locked at all: {e}")
+    if mode not in ("COMPLIANCE", "GOVERNANCE"):
+        return fail(f"{newest} retention mode is {mode!r}, not COMPLIANCE/GOVERNANCE")
+
+    # Fix round: confirming the object IS locked (above) is not the same as confirming it is
+    # locked for at least as long as this install's configured retention -- a bucket whose
+    # default retention was lowered AFTER this object was written would still show a real
+    # lock, just a shorter one. Only runs when the caller opts in (same convention as drill's
+    # own --expected-retention-days): a bare check-latest-backup run with no flag skips this.
+    if args.expected_retention_days is not None:
+        if retain_until_iso is None:
+            return fail(f"{newest} is locked ({mode}) but GetObjectRetention returned no "
+                        "RetainUntilDate at all -- cannot confirm its retention length")
+        retain_until = parse_s3_retain_until(retain_until_iso)
+        created_at = backup_key_timestamp(newest)
+        actual_days = (retain_until - created_at).total_seconds() / 86400
+        # A 1h tolerance absorbs clock skew between this process and the server and the gap
+        # between the backup's own filename timestamp and the moment it was actually PUT --
+        # never a real retention shortfall, which would be off by whole days, not minutes.
+        if actual_days < args.expected_retention_days - (1 / 24):
+            return fail(
+                f"{newest} is locked for only {actual_days:.2f}d from its own timestamp "
+                f"(RetainUntilDate {retain_until_iso}), expected at least "
+                f"{args.expected_retention_days}d -- the bucket's default retention may have "
+                "been lowered after this object was written"
+            )
+
+    try:
+        head_bytes = client.get_object_head_bytes(args.bucket, newest, len(AGE_HEADER_PREFIX))
+    except S3Error as e:
+        return fail(f"could not read the first bytes of {newest}: {e}")
+    if not head_bytes.startswith(AGE_HEADER_PREFIX):
+        return fail(f"{newest} does not start with the age encryption header -- not a real age-encrypted dump")
+
+    print(
+        f"check-latest-backup: PASS -- {newest} ({size} bytes, {age_hours:.1f}h old, "
+        f"{mode} locked, age-encrypted)"
+    )
     return 0
 
 
@@ -1197,7 +1386,7 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     for name in ("init-bucket", "init-plain-bucket", "mirror-bucket", "push", "drill",
-                 "verify-credential-scope", "verify-auth-enforced",
+                 "check-latest-backup", "verify-credential-scope", "verify-auth-enforced",
                  "verify-expired-lock-deletable", "verify-bucket-config-denied"):
         p = sub.add_parser(name)
         p.add_argument("--endpoint", required=True)
@@ -1236,6 +1425,20 @@ def main(argv: list[str]) -> int:
                                "(lowering/removing the default retention) even outside a "
                                "verify-credential-scope run. Omit to skip this check.")
     drill_p.set_defaults(func=cmd_drill)
+
+    clb_p = sub.choices["check-latest-backup"]
+    clb_p.add_argument("--prefix", default="backups/")
+    clb_p.add_argument("--max-age-hours", type=float, default=26.0,
+                        help="FAIL if the newest secrag-<timestamp>.dump.age key under "
+                             "--prefix is older than this (default 26h, matching "
+                             "SecragBackupPushTooOld's own threshold)")
+    clb_p.add_argument("--expected-retention-days", type=int, default=None,
+                        help="fix round: FAIL if the real backup's own RetainUntilDate ends "
+                             "less than this many days (minus a 1h rounding tolerance) after "
+                             "its own timestamped name -- catches a real backup landing under "
+                             "a SHORTER lock than the bucket's default retention, not just "
+                             "that it is locked at all. Omit to skip this check.")
+    clb_p.set_defaults(func=cmd_check_latest_backup)
 
     vcs_p = sub.choices["verify-credential-scope"]
     vcs_p.add_argument("--prefix", default="credscope/")
