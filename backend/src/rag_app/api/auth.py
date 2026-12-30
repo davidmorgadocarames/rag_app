@@ -16,9 +16,11 @@ from rag_app import audit, lockout, metrics, spray_guard, warmup
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.api.deps import (
+    RATE_LIMIT_DEPENDENCIES,
     SessionDep,
     SignupTrackerDep,
     _client_ip,
+    _record_rate_limit_block,
     rate_limit_account,
     rate_limit_email,
     rate_limit_login,
@@ -59,6 +61,7 @@ from rag_app.invites import redeem_invite
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.mfa import claim_recovery_code, claim_totp_step
 from rag_app.password_policy import validate_password
+from rag_app.ratelimit import RateLimiter
 from rag_app.request_log.store import record_request_safe
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
 from rag_app.security import (
@@ -675,13 +678,78 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
     return MessageResponse(detail=GENERIC_FORGOT_PASSWORD_MESSAGE)
 
 
+_reset_rate_limiters: tuple[RateLimiter, RateLimiter] | None = None
+
+
+def get_reset_rate_limiters() -> tuple[RateLimiter, RateLimiter]:
+    """``POST /auth/reset``'s OWN ``(per-IP, per-token)`` buckets -- separate
+    ``RateLimiter`` instances (capacity/refill are instance-level), same lazy-singleton
+    shape as ``rag_app.api.deps.get_wake_rate_limiter``. Tests override this dependency
+    with fresh instances (``app.dependency_overrides``)."""
+    global _reset_rate_limiters
+    if _reset_rate_limiters is None:
+        settings = get_settings()
+        _reset_rate_limiters = (
+            RateLimiter(
+                settings.reset_rate_limit_ip_capacity,
+                settings.reset_rate_limit_ip_refill_per_second,
+            ),
+            RateLimiter(
+                settings.reset_rate_limit_token_capacity,
+                settings.reset_rate_limit_token_refill_per_second,
+            ),
+        )
+    return _reset_rate_limiters
+
+
+async def rate_limit_reset(
+    request: Request,
+    limiters: Annotated[tuple[RateLimiter, RateLimiter], Depends(get_reset_rate_limiters)],
+) -> None:
+    """Throttles ``POST /auth/reset`` BEFORE any token lookup, so a blocked caller gets the
+    same 429 whether or not the token it sent exists (no token oracle). Two buckets:
+
+    - the real client IP (``_client_ip``: the signed BFF header once configured, never a
+      raw forwarded header) -- one address spraying guesses across many different tokens
+      runs out of this single budget;
+    - the SHA-256 of the submitted token (``hash_token``; the raw token never becomes a
+      bucket key) -- many addresses hammering one token run out of that token's budget.
+
+    The IP bucket is checked first and short-circuits, so an IP-blocked request never spends
+    a token-bucket token. The token is read from the raw body (same reasoning as
+    ``rate_limit_login``); a malformed body degrades to IP-only limiting and still gets the
+    route's own 422. Same 429 body, metric and coalesced ``rate_limit_block`` audit row as
+    every other limiter in ``rag_app.api.deps``."""
+    ip_limiter, token_limiter = limiters
+    ip = _client_ip(request)
+    token: str | None = None
+    try:
+        payload = await request.json()
+        if isinstance(payload, dict) and isinstance(payload.get("token"), str):
+            token = payload["token"]
+    except Exception:  # noqa: BLE001 - not JSON / no body: the endpoint's own 422 covers it
+        pass
+    allowed = ip_limiter.allow(f"reset:ip:{ip}", cost=1.0) and (
+        token is None or token_limiter.allow(f"reset:token:{hash_token(token)}", cost=1.0)
+    )
+    if not allowed:
+        metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="reset").inc()
+        _record_rate_limit_block("reset", None, ip)
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
+
+
+RATE_LIMIT_DEPENDENCIES.add(rate_limit_reset)
+
+
 @router.post(
     "/auth/reset",
     response_model=MessageResponse,
     tags=["identity"],
-    dependencies=[Depends(require_origin)],
+    dependencies=[Depends(require_origin), Depends(rate_limit_reset)],
 )
-def reset_password(request: ResetPasswordRequest, session: SessionDep) -> MessageResponse:
+def reset_password(
+    request: ResetPasswordRequest, http: Request, session: SessionDep
+) -> MessageResponse:
     """T12.4.6: POST with the token in the body (same discipline as ``/auth/verify``) --
     atomic consume (X10, ``_consume_password_reset_token``). Success sets the new password,
     revokes EVERY session of the account (logout-everywhere: a password reset is at least as
@@ -708,6 +776,10 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
         )
     ).scalar_one_or_none()
     if pending is None:
+        # A wrong/expired/used token is a failed guess: it also spends the client IP's
+        # shared failure budget (``rag_app.spray_guard``, the same one login and MFA
+        # failures feed), which raises its own 429 once exhausted.
+        spray_guard.record_spray_failure(http, "reset")
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired token")
     problems = validate_password(request.password, pending or "")
     if problems:

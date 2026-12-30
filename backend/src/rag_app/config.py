@@ -438,6 +438,14 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # for a single actor to sustain forever). See rag_app.api.deps.get_wake_rate_limiter.
     wake_rate_limit_capacity: int = 1
     wake_rate_limit_refill_per_second: float = 1.0 / 60.0
+    # POST /auth/reset's own buckets (rag_app.api.auth.rate_limit_reset), checked before any
+    # token lookup: per real client IP (one address spraying guesses across many tokens)
+    # and per token hash (many addresses hammering one token). A genuine user needs one or
+    # two attempts per link, so 20/hour per IP and 5/hour per token cost them nothing.
+    reset_rate_limit_ip_capacity: int = 20
+    reset_rate_limit_ip_refill_per_second: float = 20.0 / 3600.0
+    reset_rate_limit_token_capacity: int = 5
+    reset_rate_limit_token_refill_per_second: float = 5.0 / 3600.0
 
     # --- Global daily answer cap (R6-1, rag_app.usage_cap) ---
     # Answers per UTC day for ALL users together, counted in `usage_daily` before any LLM

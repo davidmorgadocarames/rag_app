@@ -2494,3 +2494,63 @@ too small on its own to be a calibration set, only a sanity check. The raw-seed 
 explicitly labelled smoke/preview (24 un-curated strings) and must never be read as the
 calibrated number — only the 44-item curated set is. The base64/Spanish gaps above are known
 limitations of today's plain-regex approach, not implementation bugs in this harness.
+
+## Password-reset rate limits (2026-12-30)
+
+### Context
+
+`POST /auth/reset` was guarded only by `require_origin`. The reset token is 256-bit, hashed at
+rest and single-use, so it cannot be guessed in practice, but nothing bounded how many
+attempts one caller could make: every attempt is a DB lookup, one address could spray guesses
+across any number of tokens, and many addresses could hammer one token. Every other
+unauthenticated auth route (login, register, verify, resend, forgot-password) already had a
+limit.
+
+### Decision
+
+- **Two dedicated buckets, checked before any token lookup** (`rag_app.api.auth.rate_limit_reset`,
+  registered in `RATE_LIMIT_DEPENDENCIES`): one keyed by the real client IP, one keyed by the
+  SHA-256 of the submitted token. Separate `RateLimiter` instances (capacity and refill are
+  per instance), same lazy-singleton getter shape as the `/wake` limiter
+  (`get_reset_rate_limiters`, overridable in tests). The IP bucket is checked first and
+  short-circuits, so an IP-blocked request never spends the token's budget.
+- **Settings with safe defaults** in `config.py`: `RESET_RATE_LIMIT_IP_CAPACITY` = 20 and
+  `RESET_RATE_LIMIT_IP_REFILL_PER_SECOND` = 20/hour; `RESET_RATE_LIMIT_TOKEN_CAPACITY` = 5 and
+  `RESET_RATE_LIMIT_TOKEN_REFILL_PER_SECOND` = 5/hour. A genuine user needs one or two attempts
+  per link (a password the policy rejects does not burn the token, so a retry with the same
+  link is normal); a lost env var falls back to these tight values, never to "unlimited".
+- **The client IP comes from `_client_ip`**: the signed BFF header once
+  `CLIENT_IP_HMAC_KEYS` is set, otherwise the connection address. A forged or rotating
+  `X-SecRAG-Client-IP` / `X-Forwarded-For` value never buys a fresh bucket.
+- **No token oracle**: the limiter runs before the lookup and is identical for a real, unknown,
+  expired or used token, so a blocked caller gets the same 429 body either way, and a blocked
+  attempt never consumes a real token. The raw token is never a bucket key (only its hash, held
+  in memory, never logged).
+- **Same response and telemetry as every other limiter**: `429 {"detail": "rate limit exceeded"}`,
+  `secrag_rate_limit_hits_total{route_group="reset"}` and one coalesced `rate_limit_block`
+  audit row (target `reset`, IP as HMAC) through `_record_rate_limit_block`; an audit-write
+  failure never turns the 429 into a 500.
+- **A wrong, expired or used token also feeds the shared per-IP failure budget**
+  (`spray_guard.record_spray_failure(http, "reset")`, the one login and MFA failures already
+  feed), so an address spraying across login, MFA and reset shares one failure budget; once it
+  is exhausted that route answers `429 "too many failed attempts from this address"`. Success
+  is unchanged: it still revokes every session and clears the login lockout.
+
+### Self-reported boundaries
+
+- **In-memory, single replica**: like every other limiter here, the buckets live in one
+  process and reset on restart. Several replicas would each hold their own budget until this
+  family moves to a shared store.
+- **Unparseable JSON never reaches the limiter**: FastAPI rejects it with 422 before any
+  dependency runs. That costs no DB lookup, so it is not a bypass of the protected work, but such
+  requests are not counted either. Valid JSON without a string `token` is limited by IP only.
+- **Shared-address users**: one office or NAT address shares the 20/hour IP budget. Under the
+  signed-IP header this is the real client address, not the BFF's.
+- **The per-IP failure budget is shared with login/MFA by design**: heavy reset failures from
+  one address also shorten that address's login failure budget (and the other way round).
+- **Logout is not rate limited**: it only deletes the session named by the cookie it is sent
+  and answers the same whether or not that session existed (no oracle), but its per-request
+  lookup is still unthrottled; left as a low-priority follow-up.
+- **Test-suite accumulation**: the process-wide singleton is not reset between tests; this
+  route's tests override `get_reset_rate_limiters` with fresh instances, and the other suites
+  make far fewer than 20 reset calls from the test client address.
