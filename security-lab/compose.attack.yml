@@ -32,7 +32,9 @@ networks:
 
 services:
   db:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — same reused pgvector:pg16 digest as docker-compose.yml's `db`
+    # service (deploy/k8s/base/jobs/roles-job.yaml's own pin).
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:
       POSTGRES_USER: secrag_attack
@@ -114,7 +116,10 @@ services:
   # mounted folder contains, not something this compose file can enforce at the file-system
   # level. `garak.sh`'s REST generator is the only thing that ever talks to it.
   ollama:
-    image: ${ATTACK_OLLAMA_IMAGE:-ollama/ollama:latest}
+    # Default pinned by digest (X1) — same release ollama/Dockerfile's builder stage pins
+    # (backend/tests/test_ollama_image.py), reused here instead of a second, independent pin
+    # for the same upstream image. ATTACK_OLLAMA_IMAGE can still override it.
+    image: ${ATTACK_OLLAMA_IMAGE:-ollama/ollama:latest@sha256:292ee7945dfc3d5840a181f3ab86fedb1e66703e02c8af98b50f4da56b7e278c}
     container_name: secrag-attack-ollama
     networks: [secrag_attack_net]
     volumes:

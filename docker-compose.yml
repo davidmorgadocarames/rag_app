@@ -37,7 +37,10 @@
 # to a root .env) for local development.
 services:
   db:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — the same pg16 build already reviewed and pinned for the
+    # perl+psql pgvector image in deploy/k8s/base/jobs/roles-job.yaml, reused here so compose
+    # and k8s never drift onto two different `pg16` builds.
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     # terse: the server log leaves out DETAIL lines, e.g. a unique violation's
     # "Key (email)=(…) already exists" (DA-G2-1). The same setting on Azure (runbook row 40).
     command: ["postgres", "-c", "log_error_verbosity=terse"]
@@ -58,7 +61,8 @@ services:
   # One-shot: database roles before any migration (db/roles.sql, T11.0.13). Idempotent.
   # A role gets LOGIN only when its password is set (shell or optional root .env).
   db-roles:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — same reused pgvector:pg16 digest as the `db` service above.
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     entrypoint: ["bash", "/secrag/scripts/db/apply_roles.sh"]
     # T15.11.3 (15-H-containers): this service overrides the image's own entrypoint (which
     # normally re-execs itself as `postgres` via gosu) with a plain `bash` call, so without
@@ -199,7 +203,10 @@ services:
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:latest
+    # Pinned by digest (X1) — the same release the custom `ollama/Dockerfile` builder stage
+    # pins (backend/tests/test_ollama_image.py), reused here instead of a second, independent
+    # pin for the same upstream image.
+    image: ollama/ollama:latest@sha256:292ee7945dfc3d5840a181f3ab86fedb1e66703e02c8af98b50f4da56b7e278c
     profiles: ["ci"]
     ports:
       - "127.0.0.1:11434:11434"
