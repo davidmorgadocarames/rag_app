@@ -28,6 +28,11 @@ COMPOSE_FILES = [
     REPO_ROOT / "security-lab" / "compose.juiceshop.yml",
 ]
 
+# The two external files these compose pins are reused from (never a second, independently
+# drifting source of truth — see the module docstring).
+ROLES_JOB_YAML = REPO_ROOT / "deploy" / "k8s" / "base" / "jobs" / "roles-job.yaml"
+OLLAMA_DOCKERFILE = REPO_ROOT / "ollama" / "Dockerfile"
+
 # Services whose image is built locally (never pulled from a registry) and therefore can
 # never carry a registry `@sha256:` digest. Empty today: every service in COMPOSE_FILES
 # that sets `image:` pulls from a public registry; `build:`-only services (backend,
@@ -36,8 +41,13 @@ COMPOSE_FILES = [
 # must name the exact `(file, service)` pair, never a wildcard.
 LOCALLY_BUILT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
+# Only the bash "unset-or-empty" form `${VAR:-default}` is handled; the bare `${VAR-default}`
+# ("unset-only", no colon) form is not — no compose file here uses it (grep-confirmed), and
+# if one ever did, the unrecognised literal string would simply never match `_DIGEST_PIN_RE`
+# below, so it fails CLOSED (flagged as an unpinned violation) rather than silently passing.
 _ENV_DEFAULT_RE = re.compile(r"^\$\{(?P<var>[A-Za-z_][A-Za-z0-9_]*):-(?P<default>.*)\}$")
 _DIGEST_PIN_RE = re.compile(r"^[^\s:@]+(?::[\w][\w.-]*)?@sha256:[0-9a-fA-F]{64}$")
+_SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
 def _effective_image(raw: str) -> str:
@@ -66,6 +76,32 @@ def _service_images(compose_path: Path) -> dict[str, str]:
     }
 
 
+def _digest_of(raw: str) -> str | None:
+    match = _SHA256_RE.search(raw)
+    return match.group(1) if match else None
+
+
+def _roles_job_pgvector_digest() -> str:
+    """The digest `deploy/k8s/base/jobs/roles-job.yaml` already pins for the same
+    `pgvector/pgvector` image (perl + psql, same reason the compose files reuse it)."""
+    doc = yaml.safe_load(ROLES_JOB_YAML.read_text(encoding="utf-8"))
+    image = doc["spec"]["template"]["spec"]["containers"][0]["image"]
+    digest = _digest_of(image)
+    assert digest, f"{ROLES_JOB_YAML} container image has no @sha256: digest to compare against"
+    return digest
+
+
+def _ollama_dockerfile_builder_digest() -> str:
+    """The digest `ollama/Dockerfile`'s builder stage `FROM` already pins."""
+    match = re.search(
+        r"^FROM\s+ollama/ollama@sha256:([0-9a-fA-F]{64})\s+AS\s+builder\s*$",
+        OLLAMA_DOCKERFILE.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert match, f"{OLLAMA_DOCKERFILE} builder stage has no pinned FROM to compare against"
+    return match.group(1)
+
+
 def test_every_image_in_the_compose_files_is_pinned_by_digest() -> None:
     violations = []
     for path in COMPOSE_FILES:
@@ -83,6 +119,50 @@ def test_every_compose_file_has_at_least_one_image_to_check() -> None:
     YAML structure change) — a test that can never fail is worse than no test."""
     for path in COMPOSE_FILES:
         assert _service_images(path), f"{path} has no `image:` services to check"
+
+
+def test_every_pgvector_pin_matches_the_roles_job_yaml_digest() -> None:
+    """Every `pgvector/pgvector` pin in the compose files must be the EXACT digest
+    `deploy/k8s/base/jobs/roles-job.yaml` already pins for the same image — these compose
+    pins were reused from there on purpose, never re-derived, so a future one-sided re-pin
+    (either side edited without the other) must fail loudly here, not silently diverge."""
+    expected = _roles_job_pgvector_digest()
+    mismatches = []
+    for path in COMPOSE_FILES:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for service, raw in _service_images(path).items():
+            effective = _effective_image(raw)
+            if not effective.startswith("pgvector/pgvector"):
+                continue
+            digest = _digest_of(effective)
+            if digest != expected:
+                mismatches.append(f"{rel}:{service} -> {digest!r}")
+    assert not mismatches, (
+        "pgvector digest diverged from deploy/k8s/base/jobs/roles-job.yaml "
+        f"(expected {expected!r}): " + "; ".join(mismatches)
+    )
+
+
+def test_every_ollama_pin_matches_the_ollama_dockerfile_digest() -> None:
+    """Every `ollama/ollama` pin in the compose files (including `${VAR:-default}`) must be
+    the EXACT digest `ollama/Dockerfile`'s builder stage `FROM` already pins — reused from
+    there on purpose, so a future one-sided re-pin must fail loudly here, not silently
+    diverge."""
+    expected = _ollama_dockerfile_builder_digest()
+    mismatches = []
+    for path in COMPOSE_FILES:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for service, raw in _service_images(path).items():
+            effective = _effective_image(raw)
+            if not effective.startswith("ollama/ollama"):
+                continue
+            digest = _digest_of(effective)
+            if digest != expected:
+                mismatches.append(f"{rel}:{service} -> {digest!r}")
+    assert not mismatches, (
+        "ollama digest diverged from ollama/Dockerfile's builder stage FROM "
+        f"(expected {expected!r}): " + "; ".join(mismatches)
+    )
 
 
 # --- edge cases on the helper itself (narrow synthetic inputs, not the real files) ---
