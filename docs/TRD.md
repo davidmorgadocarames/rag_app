@@ -1018,8 +1018,11 @@ catalogue analysis; this is the implementation summary.
   HSTS (no `preload` — shared `*.azurecontainerapps.io` domain, E7), `X-Content-Type-Options:
   nosniff`, `Referrer-Policy`, `Permissions-Policy`, `poweredByHeader: false` on every
   frontend response; a per-request nonce CSP (`script-src 'self' 'nonce-…'
-  'strict-dynamic'`, `style-src 'self' 'unsafe-inline'`, `frame-ancestors 'none'`) on every
-  HTML route, reported to `/api/csp-report` (`rag_app.csp_report`, E5: unauthenticated,
+  'strict-dynamic'`, `style-src`/`style-src-elem 'self' 'nonce-…'`, `style-src-attr
+  'unsafe-inline'` for React's server-rendered style attributes only, `base-uri 'none'`,
+  `frame-ancestors 'none'`) on every HTML route, and a strict API policy (`default-src 'none';
+  base-uri 'none'; form-action 'none'; frame-ancestors 'none'`) plus HSTS /
+  `Permissions-Policy` on every backend response including errors, reported to `/api/csp-report` (`rag_app.csp_report`, E5: unauthenticated,
   rate-limited by real IP, body-size capped, logs only the violated directive and the
   blocked origin — never a path or query string, CSRF-exempt by design) via both
   `report-uri` (Firefox/Safari) and the Reporting API (`Reporting-Endpoints` header,

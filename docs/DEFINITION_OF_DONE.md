@@ -593,8 +593,10 @@ native backend+frontend pair `e2e` starts (`scripts/gate.sh`'s `e2e_start_backen
 concurrently), walked by `frontend/e2e/security-headers.spec.ts`: every page, logged out and
 in, must serve HSTS (no `preload`, E7), `X-Content-Type-Options: nosniff`,
 `Referrer-Policy`, `Permissions-Policy` and a nonce CSP (`script-src 'self' 'nonce-…'
-'strict-dynamic'`, `style-src 'self' 'unsafe-inline'`, `frame-ancestors 'none'`); the spec
-also listens for the browser's own `securitypolicyviolation`-triggered console message
+'strict-dynamic'`, nonce-only `style-src`/`style-src-elem`, `style-src-attr 'unsafe-inline'`,
+`base-uri 'none'`, `frame-ancestors 'none'`) as the ENFORCED header (a report-only fallback
+fails the walk), with a fresh nonce per response; a BFF-proxied API error must carry the
+backend's strict API policy, each header once; the spec also listens for the browser's own `securitypolicyviolation`-triggered console message
 across the whole walk and fails on any. This step needs only the gate DB (register/login),
 not Ollama/the seed — no chat message is ever sent. `CSP_MODE` (`frontend/lib/csp.ts`) must
 be `"enforce"` for this step's green run to actually prove T12.2.3's Done-when ("zero

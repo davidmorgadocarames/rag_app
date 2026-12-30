@@ -107,10 +107,28 @@ connection address and emits a security event.
   make), `X-Content-Type-Options: nosniff`, `Referrer-Policy:
   strict-origin-when-cross-origin`, `Permissions-Policy`, `poweredByHeader: false` on every
   response; a per-request nonce CSP (`script-src 'self' 'nonce-…' 'strict-dynamic'`,
-  `style-src 'self' 'unsafe-inline'` — Next's own CSS-in-JS/`next/font` machinery injects
-  unnoncable `<style>` tags, the plan's documented trade-off — `frame-ancestors 'none'`) on
-  every HTML route under a matcher that excludes only `_next/static`, `_next/image`,
-  `favicon.ico` and `/api/...`.
+  `frame-ancestors 'none'`, `base-uri 'none'`, `object-src 'none'`) on every HTML route under
+  a matcher that excludes only `_next/static`, `_next/image`, `favicon.ico` and `/api/...`
+  (none of them is a document a browser runs script in; each is justified in `proxy.ts`).
+  - **Styles (ASVS v5 update):** originally `style-src 'self' 'unsafe-inline'`. Now
+    `<style>` elements need the per-request nonce (`style-src` and `style-src-elem` `'self'
+    'nonce-…'`; Next.js puts the nonce on the stylesheets it renders itself) and only style
+    ATTRIBUTES keep `'unsafe-inline'` (`style-src-attr`): React renders a `style={{…}}` prop
+    as an HTML attribute in server-rendered HTML, a nonce never applies to an attribute, and
+    three approved screens use one (`VaultDoor`, `NotFoundVault`, `LatencyPanel`). An
+    attribute can only restyle its own element; the injected-`<style>` vector is closed.
+    **Known boundaries:** Next's built-in error pages (the app has no `error.tsx` /
+    `global-error.tsx`) render a nonce-less `<style>` with their dark-mode theme, which is now
+    refused and reported, so they render light-only; browsers without `style-src-attr`
+    (pre-2022 Firefox/Safari) also refuse the three style attributes (cosmetic). Removing the
+    attribute allowance too needs those three components moved to classes / CSSOM updates.
+  - **Backend API policy:** every backend response (404/405/413/422/500 included, set once,
+    never appended) carries `default-src 'none'; base-uri 'none'; form-action 'none';
+    frame-ancestors 'none'`, HSTS, `Permissions-Policy`, `nosniff`, `Referrer-Policy` and
+    `Cache-Control: no-store`, with values identical to the frontend's static headers (the BFF
+    forwards them on `/api/...`). HSTS is unconditional: browsers ignore it over plain HTTP.
+    Only the dev-only Swagger UI / ReDoc pages keep `frame-ancestors 'none'` alone (they load
+    from a CDN).
   - **`CSP_MODE` single switch (`lib/csp.ts`):** `"report-only"` until a Playwright page walk
     proves **zero** `script-src` violations against the real built app in a real browser,
     then flipped to `"enforce"` — T12.2.3's literal Done-when is "zero violations **with CSP
