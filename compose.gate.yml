@@ -16,7 +16,9 @@ name: secrag-gate
 
 services:
   db:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — same reused pgvector:pg16 digest as docker-compose.yml's `db`
+    # service (deploy/k8s/base/jobs/roles-job.yaml's own pin).
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     # terse: no DETAIL lines (a unique violation's key value) in the server log (DA-G2-1).
     command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:

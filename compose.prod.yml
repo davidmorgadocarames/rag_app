@@ -116,7 +116,9 @@ x-frontend: &frontend
 
 services:
   db:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — same reused pgvector:pg16 digest as docker-compose.yml's `db`
+    # service (deploy/k8s/base/jobs/roles-job.yaml's own pin).
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:
       POSTGRES_USER: rag
@@ -133,7 +135,8 @@ services:
       retries: 5
 
   db-roles:
-    image: pgvector/pgvector:pg16
+    # Pinned by digest (X1) — same reused pgvector:pg16 digest as the `db` service above.
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     entrypoint: ["bash", "/secrag/scripts/db/apply_roles.sh"]
     user: postgres
     read_only: true

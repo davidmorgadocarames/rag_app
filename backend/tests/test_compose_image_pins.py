@@ -5,9 +5,10 @@ visible diff in the file. Mirrors the pins already enforced service-by-service i
 docker-compose.yml (mailpit, prometheus, alertmanager, node-exporter — X1) and the Ollama
 base image (backend/tests/test_ollama_image.py).
 
-Scope: the three compose files this block pins. `compose.gate.yml` / `compose.prod.yml`
-still carry their own, pre-existing bare `pgvector/pgvector:pg16` tag — out of scope here
-(see this block's own report for a follow-up recommendation).
+Scope: every real stack's compose file (dev, gate, prod, attack lab, juice-shop).
+`scripts/docker/tests/fixture-compose.yml` is deliberately excluded — it is a throwaway
+blue/green-switch test fixture (its own `python:3.12-alpine`), never a real stack, so it is
+never held to this pin discipline.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 COMPOSE_FILES = [
     REPO_ROOT / "docker-compose.yml",
+    REPO_ROOT / "compose.gate.yml",
+    REPO_ROOT / "compose.prod.yml",
     REPO_ROOT / "security-lab" / "compose.attack.yml",
     REPO_ROOT / "security-lab" / "compose.juiceshop.yml",
 ]

@@ -15,11 +15,16 @@ zap ghcr.io/zaproxy/zaproxy@sha256:5ccfff9a411743ab2615136a2edd7416bec9ce41572fa
 # mailpit: ALREADY pinned — reused from docker-compose.yml / compose.gate.yml.
 mailpit axllent/mailpit@sha256:23fe39e81bde596a918000b3135c0f85dc8bb4c9ea6be274b051143f3e300387
 
+# juiceshop: ALREADY pinned — same digest now baked into compose.juiceshop.yml's
+# JUICESHOP_IMAGE default, resolved read-only via `docker buildx imagetools inspect`
+# (no `docker pull` needed to read a manifest digest). Not gated by
+# attack_require_pinned_image (juiceshop is the target container, not a tool wrapper).
+juiceshop bkimminich/juice-shop:latest@sha256:c8288fd89be5f223479806211603c3de10c62fc650bba101772f2aef5abeef0d
+
 # Not yet pinned (resolve with: docker pull <tag> && docker inspect --format '{{index .RepoDigests 0}}' <tag>):
 nuclei projectdiscovery/nuclei:latest
 dalfox hahwul/dalfox:latest
 sqlmap paoloo/sqlmap:latest
-juiceshop bkimminich/juice-shop:latest
 promptfoo promptfoo/promptfoo:latest
 wapiti cyberwatch/wapiti:latest
 nikto frapsoft/nikto:latest
