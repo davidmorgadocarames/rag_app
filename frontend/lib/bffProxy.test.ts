@@ -133,6 +133,47 @@ test("a non-auth response body is passed through byte-for-byte, untouched", asyn
   assert.equal(body.access_token, "not-really-login-related");
 });
 
+// The backend's security headers (strict API CSP, HSTS, nosniff, ...) reach the browser
+// only because the BFF forwards them: on success AND error responses, on the
+// access-token-stripping path too, each exactly once and unchanged.
+const BACKEND_SECURITY_HEADERS: Record<string, string> = {
+  "content-security-policy":
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "strict-transport-security": "max-age=63072000; includeSubDomains",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+  "cache-control": "no-store",
+};
+
+for (const [label, method, path, status] of [
+  ["a 200", "GET", "/conversations", 200],
+  ["a 401 error", "GET", "/auth/me", 401],
+  ["a 422 error", "POST", "/auth/login", 422],
+  ["a 500 error", "GET", "/conversations", 500],
+  ["the token-stripping login path", "POST", "/auth/login", 200],
+] as const) {
+  test(`the backend's security headers pass through the BFF unchanged and once on ${label}`, async () => {
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ detail: "x" }), {
+        status,
+        headers: { "content-type": "application/json", ...BACKEND_SECURITY_HEADERS },
+      })) as typeof fetch;
+
+    const response = await proxyToBackend(
+      baseRequest({ method, path }),
+      baseConfig({ fetchImpl }),
+    );
+    assert.equal(response.status, status);
+    const names: string[] = [];
+    response.headers.forEach((_value, name) => names.push(name.toLowerCase()));
+    for (const [name, value] of Object.entries(BACKEND_SECURITY_HEADERS)) {
+      assert.equal(response.headers.get(name), value, name);
+      assert.equal(names.filter((n) => n === name).length, 1, name);
+    }
+  });
+}
+
 test("SSE chunks pass through progressively, unbuffered, in order", async () => {
   const encoder = new TextEncoder();
   const chunks = ['data: {"type":"conversation"}\n\n', 'data: {"type":"token"}\n\n', "data: {\"type\":\"done\"}\n\n"];

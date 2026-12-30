@@ -1,11 +1,9 @@
 // T12.2.3/T12.2.5 (E3/E9): the Playwright page walk against the REAL built app in a real
 // browser that proves (a) every static header (T12.2.1) and the per-request nonce CSP
 // (T12.2.2) are present on every page's top-level response, logged in and out, and (b) zero
-// `script-src` (or any other directive) violation is ever triggered -- Chromium logs a
-// console message for a violation under BOTH report-only and enforced CSP alike, so this
-// walk is meaningful before AND after `CSP_MODE` (frontend/lib/csp.ts) flips to `"enforce"`;
-// T12.2.3's own Done-when ("zero violations WITH CSP enforcing") is only actually proven
-// once `CSP_MODE` is `"enforce"` and this spec is green.
+// `script-src` (or any other directive) violation is ever triggered. The CSP must be the
+// ENFORCED header: a fallback of `CSP_MODE` (frontend/lib/csp.ts) to report-only fails this
+// walk, because a report-only policy logs the same violations while blocking nothing.
 //
 // `scripts/gate.sh`'s `security-headers` step starts the same native backend+frontend pair
 // as `e2e`/`zap-baseline` (`e2e_start_backend`/`e2e_start_frontend`); --full only, never CI
@@ -34,23 +32,36 @@ function assertStaticHeaders(response: Response | null, path: string): void {
   expect(headers["permissions-policy"], path).toBeTruthy();
 }
 
-function assertCsp(response: Response | null, path: string): void {
+// Returns the page's nonce so callers can prove it is fresh per request.
+async function assertCsp(response: Response | null, path: string): Promise<string> {
   const headers = response!.headers();
-  // Whichever header name is active (lib/csp.ts's CSP_MODE single switch) must be present
-  // with the real directives -- never silently absent on some pages only.
-  const csp = headers["content-security-policy"] ?? headers["content-security-policy-report-only"];
-  expect(csp, `no CSP header on ${path}`).toBeTruthy();
-  expect(csp, path).toMatch(/script-src 'self' 'nonce-[^']+' 'strict-dynamic'/);
-  expect(csp, path).toMatch(/style-src 'self' 'unsafe-inline'/);
+  // ENFORCED only: a fallback to the report-only header would keep every directive below
+  // "present" while applying none of them, so this walk must fail on it.
+  expect(headers["content-security-policy-report-only"], `report-only CSP on ${path}`).toBeUndefined();
+  const csp = headers["content-security-policy"];
+  expect(csp, `no enforced CSP header on ${path}`).toBeTruthy();
+  const cspHeaders = (await response!.headersArray()).filter(
+    (h) => h.name.toLowerCase() === "content-security-policy",
+  );
+  expect(cspHeaders, `CSP header not exactly once on ${path}`).toHaveLength(1);
+  const nonce = csp.match(/script-src 'self' 'nonce-([^']+)' 'strict-dynamic'/)?.[1];
+  expect(nonce, `no script nonce on ${path}`).toBeTruthy();
+  // <style> elements need the same nonce; only style ATTRIBUTES may be inline.
+  expect(csp, path).toContain(`style-src 'self' 'nonce-${nonce}';`);
+  expect(csp, path).toContain(`style-src-elem 'self' 'nonce-${nonce}';`);
+  expect(csp, path).toMatch(/style-src-attr 'unsafe-inline'/);
+  expect(csp.match(/'unsafe-inline'/g), path).toHaveLength(1);
+  expect(csp, path).toMatch(/base-uri 'none'/);
   expect(csp, path).toMatch(/frame-ancestors 'none'/);
   expect(csp, path).toMatch(/report-uri \/api\/csp-report/);
   expect(headers["reporting-endpoints"], path).toContain("/api/csp-report");
+  return nonce as string;
 }
 
-async function visit(page: Page, path: string): Promise<void> {
+async function visit(page: Page, path: string): Promise<string> {
   const response = await page.goto(path);
   assertStaticHeaders(response, path);
-  assertCsp(response, path);
+  return assertCsp(response, path);
 }
 
 test("every page (logged out and in) serves the required headers with zero CSP violations", async ({
@@ -106,9 +117,39 @@ test("a fresh login panel still gets the same headers (second vault-door open)",
   // already set on the page's own top-level response.
   const response = await page.goto("/login");
   assertStaticHeaders(response, "/login");
-  assertCsp(response, "/login");
+  const firstNonce = await assertCsp(response, "/login");
   await openVaultDoor(page);
   await expect(page.getByPlaceholder("email")).toBeVisible();
+  // A nonce is only a nonce if every response gets a fresh one.
+  const secondNonce = await visit(page, "/login");
+  expect(secondNonce).not.toBe(firstNonce);
+});
+
+test("a BFF-proxied API response carries the backend's strict API policy, each header once", async ({
+  page,
+}) => {
+  // Unauthenticated on purpose: an error response must carry the same headers as a success.
+  const response = await page.request.get("/api/auth/me");
+  expect(response.status()).toBe(401);
+  const headers = response.headers();
+  expect(headers["content-security-policy"]).toBe(
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
+  expect(headers["content-security-policy-report-only"]).toBeUndefined();
+  expect(headers["x-content-type-options"]).toBe("nosniff");
+  expect(headers["strict-transport-security"]).toContain("includeSubDomains");
+  expect(headers["permissions-policy"]).toBeTruthy();
+  expect(headers["cache-control"]).toBe("no-store");
+  const names = response.headersArray().map((h) => h.name.toLowerCase());
+  for (const name of [
+    "content-security-policy",
+    "strict-transport-security",
+    "x-content-type-options",
+    "referrer-policy",
+    "permissions-policy",
+  ]) {
+    expect(names.filter((n) => n === name), `${name} not exactly once`).toHaveLength(1);
+  }
 });
 
 // DEC-036 = A (DA-13-C-6): the admin dashboard is the one page whose components add inline

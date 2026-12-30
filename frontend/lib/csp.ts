@@ -43,30 +43,46 @@ export function generateNonce(randomBytes: Uint8Array): string {
 /**
  * The CSP directive string for one request's `nonce`.
  *
- * `script-src 'nonce-…' 'strict-dynamic'` (plan): only the nonce'd Next.js runtime scripts
- * (and whatever they load) may execute -- no inline/`unsafe-inline` fallback. `style-src
- * 'self' 'unsafe-inline'` (plan, E4): a few components DO use React's `style={{...}}` prop
- * (`VaultDoor.tsx`, `LatencyPanel.tsx` for Recharts' `ResponsiveContainer` sizing) -- DA-13-C-3
- * corrected this comment, which previously (wrongly) claimed zero usage. React's `style={{}}`
- * sets properties on the element's CSSOM `style` object directly (`HTMLElement.style.prop =
- * value`), never through an HTML `style="..."` attribute string -- `style-src` restricts the
- * latter (and `<style>` tags), so this usage was never actually a live violation either way;
- * `unsafe-inline` on styles here is still needed because Next's OWN CSS-in-JS/`next/font`
- * machinery injects `<style>` tags without a nonce, which the plan already documents as the
- * trade-off. Everything else defaults to `'self'` (defense in depth, not contradicted by any
- * plan row). `report-uri`/`report-to` both point at the SAME backend route (E5) so every
- * browser, old or new, reports to it.
+ * `script-src 'nonce-…' 'strict-dynamic'`: only the nonce'd Next.js runtime scripts (and
+ * whatever they load) may execute -- no inline/`unsafe-inline` fallback.
+ *
+ * Styles are split by kind:
+ * - `<style>` ELEMENTS (`style-src-elem`, and `style-src` for browsers without the split
+ *   directives) need the same per-request nonce: Next.js puts it on every stylesheet
+ *   `<link>`/inlined `<style>` it renders itself (the nonce is read from the request's CSP
+ *   header, see proxy.ts), and the app's CSS is a `'self'` stylesheet. An injected `<style>`
+ *   block -- the CSS-injection / exfiltration vector -- is refused.
+ * - `style="..."` ATTRIBUTES (`style-src-attr`) keep `'unsafe-inline'`: a nonce or hash can
+ *   never apply to an attribute (a hash only with `'unsafe-hashes'`, which breaks on every
+ *   value change). React renders a `style={{...}}` prop as an HTML attribute in the
+ *   server-rendered HTML (only client-side updates go through the CSSOM), and three
+ *   components use one: `VaultDoor.tsx` and `NotFoundVault.tsx` (ASCII-art font sizing on the
+ *   logged-out landing / 404 pages) and `LatencyPanel.tsx` (computed bar offsets). Dropping
+ *   it would change those approved screens. An attribute cannot load anything or run script;
+ *   it can only restyle the element it is on.
+ *
+ * Known boundaries: Next's BUILT-IN error pages (used because the app has no `error.tsx` /
+ * `global-error.tsx`) render a nonce-less `<style>` with their dark-mode theme -- under this
+ * policy that block is refused (and reported), so they render in their light theme only.
+ * Browsers without `style-src-attr` support (pre-2022 Firefox/Safari) fall back to
+ * `style-src` and refuse the three attributes above too (cosmetic only).
+ *
+ * `base-uri 'none'`: the app never uses `<base>`, so an injected one can never re-point
+ * relative URLs. Everything else defaults to `'self'`. `report-uri`/`report-to` both point
+ * at the SAME backend route so every browser, old or new, reports to it.
  */
 export function buildCsp(nonce: string): string {
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
-    "style-src 'self' 'unsafe-inline'",
+    `style-src 'self' 'nonce-${nonce}'`,
+    `style-src-elem 'self' 'nonce-${nonce}'`,
+    "style-src-attr 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
     "connect-src 'self'",
     "object-src 'none'",
-    "base-uri 'self'",
+    "base-uri 'none'",
     "form-action 'self'",
     "frame-ancestors 'none'",
     `report-uri ${CSP_REPORT_PATH}`,

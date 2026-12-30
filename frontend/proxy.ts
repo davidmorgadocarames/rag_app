@@ -48,10 +48,22 @@ export function proxy(request: NextRequest): NextResponse {
 }
 
 export const config = {
-  // Every HTML route EXCEPT: Next's own static/image assets (no nonce needed, and the
-  // matcher must not force every asset byte through this function), the favicon, and
-  // /api/... (the BFF proxy -- a nonce/CSP header on a JSON response is meaningless and
-  // T12.2.2's `report-uri`/`report-to` target, /api/csp-report, must stay reachable
-  // unconditionally rather than depend on this same `proxy.ts` running first).
+  // Every HTML route EXCEPT the paths below. None of them is ever a document a browser runs
+  // script in, so a document CSP on them would protect nothing; the static headers
+  // (HSTS, nosniff, Referrer-Policy, Permissions-Policy) still reach all of them through
+  // next.config.mjs's `headers()`.
+  // - `_next/static`: hashed, immutable JS/CSS/font build output. A browser applies CSP
+  //   from a document's (or worker's) own response, never from a script/stylesheet
+  //   subresource's -- and the app starts no workers -- so a header here would be ignored,
+  //   while running this function for every asset byte would cost a nonce per file.
+  // - `_next/image`: the image optimizer's output. The app does not use next/image, and Next
+  //   sends its own sandboxing CSP (`script-src 'none'; frame-src 'none'; sandbox`) on that
+  //   route regardless.
+  // - `favicon.ico`: an image.
+  // - `api/`: the BFF and its JSON route handlers. A nonce-based document policy on JSON is
+  //   meaningless; every proxied backend response already carries the backend's own strict
+  //   API policy (`default-src 'none'; frame-ancestors 'none'`, forwarded by the BFF), and
+  //   the policy's own report target, /api/csp-report, must stay reachable unconditionally
+  //   rather than depend on this same function running first.
   matcher: ["/((?!_next/static|_next/image|favicon.ico|api/).*)"],
 };
