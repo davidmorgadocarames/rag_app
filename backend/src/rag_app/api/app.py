@@ -255,11 +255,11 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     )
     app.state.preview_all = preview_all
     app.state.docs_enabled = docs_enabled
-    # DEBT-104: registered BEFORE the security-headers middleware so it ends up INSIDE it
+    # Registered BEFORE the security-headers middleware so it ends up INSIDE it
     # (see `_add_ip_block_enforcement`'s own docstring) -- a blocked response still gets the
     # same security headers every other response does.
     _add_ip_block_enforcement(app)
-    # FE-M1 (bugs-now, 2026-12-23): a too-large body is rejected before the IP-block check
+    # A too-large body is rejected before the IP-block check
     # or any route/background task ever sees it. Pure ASGI, added via `add_middleware`
     # (Starlette inserts at the front of its own list, so the last one added wins the
     # outermost slot -- same rule `_add_ip_block_enforcement`'s docstring explains).
