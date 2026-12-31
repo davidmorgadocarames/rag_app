@@ -289,6 +289,31 @@ totp_code() {  # <project> <secret>
     'import pyotp, sys; print(pyotp.TOTP(sys.argv[1]).now())' "$2"
 }
 
+# totp_step_now: the RFC 6238 30s time-step index for "right now" -- the same step
+# `rag_app.mfa.claim_totp_step` derives server-side from the code it is handed.
+totp_step_now() { echo $(( $(date +%s) / 30 )); }
+
+# totp_code_fresh <project> <secret>: like totp_code, but first waits out the rest of the
+# CURRENT 30s step whenever it is the same step `_LAST_TOTP_STEP` already names (every
+# earlier call this script made). `claim_totp_step` (mfa.py) atomically refuses a code whose
+# step is not STRICTLY newer than the last one this account already claimed -- a real replay
+# guard, never weakened here. The wall-clock race this fixes is this script's OWN: enrolling
+# MFA and then logging in again (after a restart cycle that can finish in well under 30s)
+# used to compute two codes for the SAME step, the second one correctly refused as a replay.
+# Waiting for a genuinely new step before asking for a new code avoids ever colliding with
+# the guard, rather than asking the guard to accept one.
+totp_code_fresh() {  # <project> <secret>
+  local step target
+  step="$(totp_step_now)"
+  if [ -n "${_LAST_TOTP_STEP:-}" ] && [ "$step" -le "$_LAST_TOTP_STEP" ]; then
+    target=$(( (_LAST_TOTP_STEP + 1) * 30 ))
+    while [ "$(date +%s)" -lt "$target" ]; do sleep 1; done
+    step="$(totp_step_now)"
+  fi
+  _LAST_TOTP_STEP="$step"
+  totp_code "$1" "$2"
+}
+
 # complete_login_mfa <project> <login_res>: given `http POST /auth/login`'s own "<body>\n
 # <status>" pair, finishes the login-MFA step if the account already has MFA enabled
 # (`mfa_required: true` -- true for every login AFTER the first, once MFA_SECRET below is
@@ -302,7 +327,7 @@ complete_login_mfa() {
   body="$(body_of "$res")"
   required="$(json_get_bool mfa_required <<<"$body")"
   [ "$required" = True ] || { echo "$res"; return; }
-  code="$(totp_code "$project" "$MFA_SECRET")"
+  code="$(totp_code_fresh "$project" "$MFA_SECRET")"
   http POST /auth/login/mfa "{\"code\": \"$code\"}"
 }
 
@@ -366,7 +391,7 @@ mfa_enrollment_required="$(json_get_bool mfa_enrollment_required <<<"$(body_of "
 res="$(http POST /account/mfa/enroll "{\"current_password\": \"$password\"}")"
 [ "$(status_of "$res")" = 200 ] || fail "mfa enrol" "HTTP $(status_of "$res") on /account/mfa/enroll"
 MFA_SECRET="$(json_get secret <<<"$(body_of "$res")")"
-mfa_code="$(totp_code "$project" "$MFA_SECRET")"
+mfa_code="$(totp_code_fresh "$project" "$MFA_SECRET")"
 res="$(http POST /account/mfa/confirm "{\"current_password\": \"$password\", \"code\": \"$mfa_code\"}")"
 [ "$(status_of "$res")" = 200 ] || fail "mfa confirm" "HTTP $(status_of "$res") on /account/mfa/confirm"
 say "forced-enrolment MFA completed for the dedicated account"
