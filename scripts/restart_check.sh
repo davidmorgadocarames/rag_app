@@ -285,43 +285,46 @@ json_get_bool() { python3 -c 'import json,sys; print(bool(json.load(sys.stdin).g
 
 # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1, no exemption): login() now forces every
 # account through an MFA step before a session is fully usable -- this script's own
-# bootstrapped account is no exception. `totp_code` computes a real RFC 6238 code from the
-# account's own secret INSIDE the backend container (`compose exec`, the one place `pyotp`
-# -- a backend dependency, not installed in this script's bare host `python3` -- is already
-# guaranteed present), the same primitive `frontend/e2e/totp.ts` uses for Playwright.
-totp_code() {  # <project> <secret>
-  compose "$1" exec -T backend python -c \
-    'import pyotp, sys; print(pyotp.TOTP(sys.argv[1]).now())' "$2"
-}
-
-# totp_step_now: the RFC 6238 30s time-step index for "right now" -- the same step
-# `rag_app.mfa.claim_totp_step` derives server-side from the code it is handed.
-totp_step_now() { echo $(( $(date +%s) / 30 )); }
-
-# totp_code_fresh <project> <secret>: like totp_code, but first waits out the rest of the
-# CURRENT 30s step whenever it is the same step `$LAST_TOTP_STEP_FILE` already names (every
-# earlier call this script made). `claim_totp_step` (mfa.py) atomically refuses a code whose
-# step is not STRICTLY newer than the last one this account already claimed -- a real replay
-# guard, never weakened here. The wall-clock race this fixes is this script's OWN: enrolling
-# MFA and then logging in again (after a restart cycle that can finish in well under 30s)
-# used to compute two codes for the SAME step, the second one correctly refused as a replay.
-# Waiting for a genuinely new step before asking for a new code avoids ever colliding with
-# the guard, rather than asking the guard to accept one. The last step claimed is read from/
-# written to `$LAST_TOTP_STEP_FILE` (never a plain variable -- every call site reads this
-# function's result via `x="$(totp_code_fresh ...)"`, a command-substitution subshell, so a
-# variable assignment inside it never survives to the next call, same reasoning as the
-# cookie files above).
+# bootstrapped account is no exception. `totp_code_fresh` computes a real RFC 6238 code from
+# the account's own secret INSIDE the backend container (`compose exec`, the one place
+# `pyotp` -- a backend dependency, not installed in this script's bare host `python3` -- is
+# already guaranteed present), the same primitive `frontend/e2e/totp.ts` uses for Playwright.
+#
+# It first waits out the rest of the CURRENT 30s step whenever it is the same step
+# `$LAST_TOTP_STEP_FILE` already names (every earlier call this script made). `claim_totp_
+# step` (mfa.py) atomically refuses a code whose step is not STRICTLY newer than the last one
+# this account already claimed -- a real replay guard, never weakened here. The wall-clock
+# race this fixes is this script's OWN: enrolling MFA and then logging in again (after a
+# restart cycle that can finish in well under 30s) used to compute two codes for the SAME
+# step, the second one correctly refused as a replay.
+#
+# The step index AND the code are derived from the SAME timestamp inside ONE python call --
+# never a separate `date` call for the step and a separate pyotp `.now()` call for the code
+# (an earlier version of this fix did exactly that, and a real 30s boundary landing between
+# the two calls could desync which step this script RECORDS as used from the step the code
+# it actually sends corresponds to). `pyotp.TOTP(...).at(step * 30)` computes the code for
+# the EXACT step just read, not "whatever `.now()` reads a moment later".
+#
+# The last step claimed is read from/written to `$LAST_TOTP_STEP_FILE` (never a plain
+# variable -- every call site reads this function's result via `x="$(totp_code_fresh ...)"`,
+# a command-substitution subshell, so a variable assignment inside it never survives to the
+# next call, same reasoning as the cookie files above).
 totp_code_fresh() {  # <project> <secret>
-  local step target last
-  step="$(totp_step_now)"
+  local last target out
   last="$(cat "$LAST_TOTP_STEP_FILE" 2>/dev/null || true)"
-  if [ -n "$last" ] && [ "$step" -le "$last" ]; then
+  if [ -n "$last" ]; then
     target=$(( (last + 1) * 30 ))
     while [ "$(date +%s)" -lt "$target" ]; do sleep 1; done
-    step="$(totp_step_now)"
   fi
-  printf '%s' "$step" >"$LAST_TOTP_STEP_FILE"
-  totp_code "$1" "$2"
+  out="$(compose "$1" exec -T backend python -c '
+import sys, time
+import pyotp
+step = int(time.time() // 30)
+print(step)
+print(pyotp.TOTP(sys.argv[1]).at(step * 30))
+' "$2")"
+  printf '%s' "$(head -n1 <<<"$out")" >"$LAST_TOTP_STEP_FILE"
+  tail -n1 <<<"$out"
 }
 
 # complete_login_mfa <project> <login_res>: given `http POST /auth/login`'s own "<body>\n
@@ -392,7 +395,7 @@ res="$(http POST /auth/login "$creds")"
 # T15.24.1 fix round 1: a brand-new account (just bootstrapped, no UserMfa row) is forced
 # through enrolment before any other route works (ASVS V6.3.3, DEC-156 Q1 -- no exemption,
 # demo accounts included). Complete it the same way a real first login would: enrol, confirm
-# with a real code (computed inside the backend container, see `totp_code` above).
+# with a real code (computed inside the backend container, see `totp_code_fresh` above).
 # `/account/mfa/confirm` also satisfies THIS session's own login-MFA proof (auth.py's
 # `mfa_confirm`) -- no separate `/auth/login/mfa` call needed for this first login.
 mfa_enrollment_required="$(json_get_bool mfa_enrollment_required <<<"$(body_of "$res")")"
@@ -426,7 +429,7 @@ say "conversation created (one encrypted user message)"
 # login-MFA step (T15.24.1 fix round 1 -- MFA is already enabled on this account since step
 # 3, so this always needs /auth/login/mfa, never the enrolment flow again), read the
 # conversation, decrypt check. <project> is whichever compose project currently answers on
-# $API (`totp_code`'s own `compose exec` target).
+# $API (`totp_code_fresh`'s own `compose exec` target).
 login_and_read() {
   local step="$1" proj="$2" res first
   res="$(http POST /auth/login "$creds")"
