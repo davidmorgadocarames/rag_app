@@ -238,8 +238,13 @@ db_sql() { compose "$1" exec -T db psql -U rag -d rag -X -tAc "$2"; }
 COOKIE_DIR="$(mktemp -d)"
 SESSION_COOKIE_FILE="$COOKIE_DIR/session"
 CSRF_COOKIE_FILE="$COOKIE_DIR/csrf"
+# Same FILE-not-variable reasoning as the cookie files above -- `totp_code_fresh` below is
+# always called as `x="$(totp_code_fresh ...)"`, a command substitution subshell, so a plain
+# variable it set would never be visible to the NEXT call either.
+LAST_TOTP_STEP_FILE="$COOKIE_DIR/last_totp_step"
 : >"$SESSION_COOKIE_FILE"
 : >"$CSRF_COOKIE_FILE"
+: >"$LAST_TOTP_STEP_FILE"
 _absorb_set_cookie() {  # <raw "Set-Cookie: name=value; ..." header line>
   local rest name value
   rest="$(sed -E 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *//' <<<"$1")"
@@ -294,23 +299,28 @@ totp_code() {  # <project> <secret>
 totp_step_now() { echo $(( $(date +%s) / 30 )); }
 
 # totp_code_fresh <project> <secret>: like totp_code, but first waits out the rest of the
-# CURRENT 30s step whenever it is the same step `_LAST_TOTP_STEP` already names (every
+# CURRENT 30s step whenever it is the same step `$LAST_TOTP_STEP_FILE` already names (every
 # earlier call this script made). `claim_totp_step` (mfa.py) atomically refuses a code whose
 # step is not STRICTLY newer than the last one this account already claimed -- a real replay
 # guard, never weakened here. The wall-clock race this fixes is this script's OWN: enrolling
 # MFA and then logging in again (after a restart cycle that can finish in well under 30s)
 # used to compute two codes for the SAME step, the second one correctly refused as a replay.
 # Waiting for a genuinely new step before asking for a new code avoids ever colliding with
-# the guard, rather than asking the guard to accept one.
+# the guard, rather than asking the guard to accept one. The last step claimed is read from/
+# written to `$LAST_TOTP_STEP_FILE` (never a plain variable -- every call site reads this
+# function's result via `x="$(totp_code_fresh ...)"`, a command-substitution subshell, so a
+# variable assignment inside it never survives to the next call, same reasoning as the
+# cookie files above).
 totp_code_fresh() {  # <project> <secret>
-  local step target
+  local step target last
   step="$(totp_step_now)"
-  if [ -n "${_LAST_TOTP_STEP:-}" ] && [ "$step" -le "$_LAST_TOTP_STEP" ]; then
-    target=$(( (_LAST_TOTP_STEP + 1) * 30 ))
+  last="$(cat "$LAST_TOTP_STEP_FILE" 2>/dev/null || true)"
+  if [ -n "$last" ] && [ "$step" -le "$last" ]; then
+    target=$(( (last + 1) * 30 ))
     while [ "$(date +%s)" -lt "$target" ]; do sleep 1; done
     step="$(totp_step_now)"
   fi
-  _LAST_TOTP_STEP="$step"
+  printf '%s' "$step" >"$LAST_TOTP_STEP_FILE"
   totp_code "$1" "$2"
 }
 
