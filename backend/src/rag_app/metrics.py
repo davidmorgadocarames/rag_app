@@ -149,6 +149,25 @@ MFA_REENROLL_TOTAL = Counter(
     registry=REGISTRY,
 )
 
+# T15.24.5 (block asvs-audit, V16.3.2/V16.3.4): "reason" is a small, fixed, developer-chosen
+# vocabulary (permission_denied / mfa_required / ownership_404), same hygiene as every other
+# label on this page -- never a user id, permission string or path. UNEXPECTED_ERROR_TOTAL
+# deliberately carries NO label (an exception class name is not a bounded vocabulary) --
+# `audit_events.EVENT_UNEXPECTED_ERROR` carries the per-route/class detail instead.
+AUTHZ_DENIED_TOTAL = Counter(
+    "secrag_authz_denied_total",
+    "Requests denied by require_permission / require_permission_and_mfa / an ownership-404"
+    " check, by reason.",
+    ["reason"],
+    registry=REGISTRY,
+)
+
+UNEXPECTED_ERROR_TOTAL = Counter(
+    "secrag_unexpected_error_total",
+    "Unhandled exceptions caught by the global exception handler (rag_app.api.app).",
+    registry=REGISTRY,
+)
+
 # D-ER (asynchronous erasure): published by rag_app.erasure.refresh_erasure_gauges, called
 # right after a request commits and by the purger's own bookkeeping — see that function's
 # docstring for the known cross-process visibility limitation (the purger Job is a separate
