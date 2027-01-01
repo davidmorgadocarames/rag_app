@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Iterator
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
@@ -409,7 +410,16 @@ def test_e2e_seed_deactivated_account_is_a_real_inactivity_suspension(
     panel's own list endpoint calls -- omits it entirely. Fails on the old seed script (a
     free-text reason that does not start with ``AUTO_DEACTIVATED_REASON_PREFIX``): the row
     would be missing from the list and ``reactivate_account`` would raise
-    ``SecuritySuspensionError`` instead of clearing it."""
+    ``SecuritySuspensionError`` instead of clearing it. The seed script creates real users
+    through ``rag_app.admin.create_verified_user``, which wraps a per-user key with
+    ``DATA_MASTER_KEY`` (``rag_app.crypto.wrap_key``) -- every other DB test file that
+    creates a user this way sets a throwaway key itself (module-level ``_master_key``
+    fixture or an explicit ``monkeypatch.setenv`` call); this file's other tests insert
+    users with a raw SQL statement that bypasses crypto entirely, so this is the only test
+    here that needs one. Without it, the test is not hermetic: it only passes where an
+    ambient ``DATA_MASTER_KEY`` happens to be set (a local ``backend/.env``), and fails
+    wherever it is not (CI)."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("E2E_ADMIN_PASSWORD", "a-throwaway-password-1!")
     monkeypatch.setenv("INACTIVE_USER_WARN_DAYS", "90")
     monkeypatch.setenv("INACTIVE_USER_DEACTIVATE_DAYS", "120")
