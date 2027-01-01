@@ -81,7 +81,7 @@ class _NoSession:
 
 class _RecordingSession:
     """Records whether ``execute``/``commit`` were called, without needing a real database --
-    DA-16b-4: ``record_heartbeat`` must never commit the caller's session."""
+    ``record_heartbeat`` must never commit the caller's session."""
 
     def __init__(self) -> None:
         self.execute_calls = 0
@@ -110,8 +110,8 @@ class _RecordingSession:
 def test_record_heartbeat_rejects_a_hardware_key_outside_the_allow_list(
     hardware: dict[str, object],
 ) -> None:
-    """DA-16b-2: validated before any SQL runs -- `_NoSession` proves the check happens
-    first, never after an INSERT is already issued."""
+    """Validated before any SQL runs -- `_NoSession` proves the check happens first, never
+    after an INSERT is already issued."""
     with pytest.raises(registry.DisallowedHardwareKeyError):
         registry.record_heartbeat(
             _NoSession(),
@@ -174,9 +174,9 @@ def test_record_heartbeat_accepts_every_allow_listed_hardware_key(
 
 
 def test_record_heartbeat_never_commits_the_caller_session() -> None:
-    """DA-16b-4: the caller owns the transaction boundary -- a hidden commit inside a
-    plain data-access helper would force an early commit of whatever ELSE is pending on
-    the caller's session."""
+    """The caller owns the transaction boundary -- a hidden commit inside a plain
+    data-access helper would force an early commit of whatever ELSE is pending on the
+    caller's session."""
     session = _RecordingSession()
     registry.record_heartbeat(session, uuid.uuid4(), "all", "v1", [], {})
     assert session.committed is False

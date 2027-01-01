@@ -21,9 +21,9 @@ from sqlalchemy.orm import Session
 
 from rag_app.settings.roles import Role
 
-# DA-16b-2: `hardware` is a free-form jsonb column read later by admin/observability
-# features; without a fixed allow-list a caller could put a hostname, IP, env var or path
-# in there. Matches the existing `rag_app.eval.latency.machine_info()` hardware-fact shape
+# `hardware` is a free-form jsonb column read later by admin/observability features;
+# without a fixed allow-list a caller could put a hostname, IP, env var or path in there.
+# Matches the existing `rag_app.eval.latency.machine_info()` hardware-fact shape
 # (cpu/cpu_count/ram_gib/gpu) plus the `ram_gb`/`gpu_vram_gb` spelling already used by the
 # model catalogue -- no network-identifying or secret-shaped key is on this list.
 _ALLOWED_HARDWARE_KEYS: Final[frozenset[str]] = frozenset(
@@ -32,8 +32,8 @@ _ALLOWED_HARDWARE_KEYS: Final[frozenset[str]] = frozenset(
 
 
 class DisallowedHardwareKeyError(ValueError):
-    """Raised when ``hardware`` carries a key outside the fixed allow-list (DA-16b-2) --
-    guards against a hostname, IP, env var, path or secret ever reaching this table, which
+    """Raised when ``hardware`` carries a key outside the fixed allow-list -- guards
+    against a hostname, IP, env var, path or secret ever reaching this table, which
     `secrag_backup` can read."""
 
 
@@ -98,12 +98,12 @@ def record_heartbeat(
     instance only ever heartbeats from its own single process, so no lock is needed either.
 
     Validates ``hardware``'s keys against a fixed allow-list and that every ``models``
-    entry is a non-empty string BEFORE issuing any SQL (DA-16b-2) -- a caller never pays
-    for a half-written row on a rejected payload.
+    entry is a non-empty string BEFORE issuing any SQL -- a caller never pays for a
+    half-written row on a rejected payload.
 
-    Does **not** commit (DA-16b-4): the caller owns the transaction boundary, same as every
-    other plain data-access helper in this module (``active_roles`` never commits either);
-    a periodic-tick caller decides for itself when to commit its own session."""
+    Does **not** commit: the caller owns the transaction boundary, same as every other
+    plain data-access helper in this module (``active_roles`` never commits either); a
+    periodic-tick caller decides for itself when to commit its own session."""
     _validate_hardware(hardware)
     _validate_models(models)
     session.execute(
