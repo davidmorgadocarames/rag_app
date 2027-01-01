@@ -1528,7 +1528,11 @@ def _audit_department_change(
 def _flush_department_change(session: Session) -> None:
     """DA-21-B-8: a concurrent identical grant/request loses on the table's own unique key
     and gets a 409, never an unhandled 500. Flushed explicitly (not left to commit) so the
-    conflict surfaces before any session is revoked."""
+    conflict surfaces before any session is revoked -- and called by every caller
+    IMMEDIATELY after its own ``add``/``delete``, before any other write helper runs (e.g.
+    one that queries or flushes the session for its own bookkeeping): that helper's own
+    flush would otherwise be the first one to hit this table's unique key, unprotected by
+    this function's `except` at all."""
     try:
         session.flush()
     except IntegrityError as exc:
@@ -1680,6 +1684,11 @@ def admin_assign_department(
                 user_id=user_id, department_id=department.id, requested_by_admin_id=admin.id
             )
         )
+        # Flush (and convert a race on this table to 409) BEFORE anything else touches the
+        # session: a write helper called afterwards may do its own querying/flushing for
+        # unrelated bookkeeping, and that must never be the point where THIS table's own
+        # race first surfaces, unprotected, to the caller.
+        _flush_department_change(session)
         _audit_department_change(
             session,
             admin_id=admin.id,
@@ -1688,13 +1697,13 @@ def admin_assign_department(
             action="request_department",
             event_result="department_requested",
         )
-        _flush_department_change(session)
         session.commit()
         return AdminDepartmentChangeResponse(
             detail="Pending a second admin's approval.", active=False
         )
 
     session.add(UserDepartment(user_id=user_id, department_id=department.id))
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1703,7 +1712,6 @@ def admin_assign_department(
         action="assign_department",
         event_result="department_assigned",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department assigned.", active=True)
@@ -1756,6 +1764,9 @@ def admin_approve_department(
     assert department is not None  # FK + the row lock above: it cannot vanish mid-request
     session.delete(pending)
     session.add(UserDepartment(user_id=user_id, department_id=department_id))
+    # Same ordering as admin_assign_department above: flush (and convert a race to 409)
+    # before any write helper gets a chance to flush this pending row unprotected.
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1764,7 +1775,6 @@ def admin_approve_department(
         action="approve_department",
         event_result="department_approved",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department approved and assigned.", active=True)
