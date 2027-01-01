@@ -1266,7 +1266,10 @@ def admin_create_user(
     settings = get_settings()
     if not reserve_new_account(session, settings.new_account_daily_cap):
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
-        audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+        # Telemetry-only: `reserve_new_account` already committed its own cap check above,
+        # so a failure writing just this audit row must never turn the already-decided 429
+        # into an unrelated 500.
+        audit.record_event_safe(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
         session.commit()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
 
@@ -2165,7 +2168,11 @@ def mfa_step_up(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
-        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        # Telemetry-only: `mfa_locked_until` above is a read, the lockout state itself was
+        # committed earlier by `record_mfa_failure` -- a failure writing just this audit row
+        # must never turn the already-decided 429 into an unrelated 500 (same reasoning as
+        # the new-account-cap site above).
+        audit.record_event_safe(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
         session.commit()
         # T15.15.3 (DEC-129): `suspicion_reason="repeated_failures"` only here -- the
         # per-account MFA lockout guard above has already decided this account crossed its
