@@ -275,14 +275,17 @@ def test_record_heartbeat_accepts_plausible_hardware_values_including_unicode(
 @pytest.mark.parametrize(
     "models",
     [
-        ["192.168.1.50"],
-        ["model-host.example.com"],
-        ["/opt/models/secret"],
-        ["x" * 300],
-        ["qwen2.5:7b", "2001:db8::1"],  # one bad entry among good ones still rejects
+        ["192.168.1.50"],  # IPv4
+        ["2001:db8::1"],  # IPv6
+        ["/etc/x"],  # leading-slash path
+        ["../x"],  # path traversal
+        ["a/b/c"],  # more than one '/' -- not the one allowed HF-style separator
+        ["C:\\Users\\x"],  # backslash path
+        ["x" * 300],  # over the length cap
+        ["qwen2.5:7b", "192.168.1.50"],  # one bad entry among good ones still rejects
     ],
 )
-def test_record_heartbeat_applies_the_same_value_discipline_to_model_entries(
+def test_record_heartbeat_rejects_a_malicious_or_oversized_model_entry(
     models: list[object],
 ) -> None:
     with pytest.raises(registry.InvalidModelEntryError):
@@ -294,3 +297,32 @@ def test_record_heartbeat_applies_the_same_value_discipline_to_model_entries(
             models,
             {},  # type: ignore[arg-type]
         )
+
+
+def _real_project_model_ids() -> list[str]:
+    """Every model identifier this project's own checked-in config actually uses --
+    loaded from the real files, not hand-copied, so a future edit to any of them is
+    re-checked automatically."""
+    from rag_app.config import Settings
+    from rag_app.eval.exam_env import load_exam_env
+    from rag_app.models_catalog.catalog import load_catalogue
+
+    ids: list[str] = [load_exam_env().model_name]
+    for entry in load_catalogue():
+        ids.append(entry.id)
+        ids.append(entry.engine_model_name)
+    ids.append(Settings.model_fields["llm_model"].default)
+    ids.append(Settings.model_fields["embed_model"].default)
+    ids.append(Settings.model_fields["reranker_model"].default)
+    return ids
+
+
+@pytest.mark.parametrize("model_id", _real_project_model_ids())
+def test_record_heartbeat_accepts_every_real_project_model_id(model_id: str) -> None:
+    """DA-16b-8: this project's own catalogue ids (``"qwen2.5-7b"``), engine tags
+    (``"qwen2.5:7b-instruct-q4_K_M"``) and the HF-style reranker default
+    (``"BAAI/bge-reranker-base"``) must all pass -- the hardware hostname/path heuristic
+    rejected two of these; the dedicated model-id shape must not."""
+    session = _RecordingSession()
+    registry.record_heartbeat(session, uuid.uuid4(), "all", "v1", [model_id], {})
+    assert session.execute_calls == 1

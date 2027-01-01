@@ -63,9 +63,20 @@ class DisallowedHardwareValueError(ValueError):
 
 
 class InvalidModelEntryError(ValueError):
-    """Raised when ``models`` contains anything other than a short, plain, non-empty
-    string -- the column stores model identifiers (e.g. ``"qwen2.5:7b"``), never
-    arbitrary objects, oversized text, or a hostname/IP/path-shaped value."""
+    """Raised when ``models`` contains anything other than a well-formed model identifier
+    -- the column stores ids like ``"qwen2.5-7b"``, ``"qwen2.5:7b-instruct-q4_K_M"`` or
+    ``"BAAI/bge-reranker-base"`` (this project's own catalogue/config defaults), never
+    arbitrary objects, oversized text, or an IP/filesystem-path-shaped value."""
+
+
+_MAX_MODEL_ID_LEN: Final[int] = 128
+# A model identifier's OWN shape (distinct from the hardware hostname/path heuristic
+# below): letters/digits plus `. _ - :` (catalogue ids use `-`, engine tags use `:`/`_`,
+# e.g. "qwen2.5:7b-instruct-q4_K_M"), and AT MOST ONE `/` (Hugging-Face-style
+# "org/model", e.g. "BAAI/bge-reranker-base") -- never more than one, never leading, never
+# trailing (the required non-empty segment on each side of the optional `/` already rules
+# those out structurally).
+_MODEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.:-]+(?:/[A-Za-z0-9_.:-]+)?")
 
 
 def _looks_like_network_address_or_path(value: str) -> bool:
@@ -122,9 +133,28 @@ def _validate_hardware(hardware: dict[str, Any]) -> None:
             _validate_bounded_number(key, value)
 
 
+def _validate_model_entry(entry: Any) -> None:
+    if not isinstance(entry, str) or not entry:
+        raise InvalidModelEntryError(f"a models entry must be a non-empty string, got {entry!r}")
+    if len(entry) > _MAX_MODEL_ID_LEN:
+        raise InvalidModelEntryError(
+            f"a models entry exceeds the maximum length of {_MAX_MODEL_ID_LEN} characters"
+        )
+    if entry.startswith((".", "/")) or ".." in entry or "\\" in entry:
+        raise InvalidModelEntryError(f"a models entry is not a well-formed model id: {entry!r}")
+    try:
+        ipaddress.ip_address(entry)
+    except ValueError:
+        pass
+    else:
+        raise InvalidModelEntryError(f"a models entry looks like an IP address: {entry!r}")
+    if not _MODEL_ID_RE.fullmatch(entry):
+        raise InvalidModelEntryError(f"a models entry is not a well-formed model id: {entry!r}")
+
+
 def _validate_models(models: list[str]) -> None:
     for entry in models:
-        _validate_short_plain_string("a models entry", entry, error_cls=InvalidModelEntryError)
+        _validate_model_entry(entry)
 
 
 @dataclass(frozen=True)
@@ -167,9 +197,9 @@ def record_heartbeat(
     concurrent heartbeats for two DIFFERENT instances never race each other; the same
     instance only ever heartbeats from its own single process, so no lock is needed either.
 
-    Validates ``hardware``'s keys against a fixed allow-list and that every ``models``
-    entry is a non-empty string BEFORE issuing any SQL -- a caller never pays for a
-    half-written row on a rejected payload.
+    Validates ``hardware``'s keys and values against a fixed allow-list/shape, and every
+    ``models`` entry against its own model-identifier shape, BEFORE issuing any SQL -- a
+    caller never pays for a half-written row on a rejected payload.
 
     Does **not** commit: the caller owns the transaction boundary, same as every other
     plain data-access helper in this module (``active_roles`` never commits either); a

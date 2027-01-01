@@ -36,10 +36,19 @@ second queue mechanism.
   ages out of `active_roles()`'s result, nothing prunes it as part of this feature.
 - `record_heartbeat`'s `hardware` argument is validated against a fixed key allow-list
   (`cpu`/`cpu_count`/`ram_gib`/`ram_gb`/`gpu`/`gpu_vram_gb` — the existing
-  `rag_app.eval.latency.machine_info()` hardware-fact shape); `models` entries must be
-  non-empty strings. Both checks run before any SQL, so a rejected payload never reaches
-  the table `secrag_backup` can read. `record_heartbeat`/`active_roles` never commit the
-  caller's session — the caller (the future periodic-tick entrypoint) owns that boundary.
+  `rag_app.eval.latency.machine_info()` hardware-fact shape), and each key's VALUE is
+  checked too: `cpu`/`gpu` must be a short plain string that is not shaped like a
+  hostname/IP address/filesystem path, the numeric keys must be a finite, non-boolean
+  number within a fixed range. `models` entries are checked against their OWN, separate
+  model-identifier shape (letters/digits plus `. _ - :`, at most one `/`, bounded length,
+  no leading `.`/`/`, no `..`, no backslash, not IP-shaped) rather than the hardware
+  heuristic — this project's own model ids use `:`/`-`/`.` tags
+  (`"qwen2.5:7b-instruct-q4_K_M"`) and one Hugging-Face-style `org/model` id
+  (`"BAAI/bge-reranker-base"`, the `reranker_model` default), both of which the hardware
+  hostname/path heuristic would wrongly reject. All checks run before any SQL, so a
+  rejected payload never reaches the table `secrag_backup` can read.
+  `record_heartbeat`/`active_roles` never commit the caller's session — the caller (the
+  future periodic-tick entrypoint) owns that boundary.
 - No sharding, no P2P, no microservices split: this is a modular monolith running the same
   image under two different capability flags. A replica is for HA/throughput only, never for
   read routing (every replica can serve any request).
