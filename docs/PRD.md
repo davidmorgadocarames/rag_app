@@ -59,12 +59,18 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   intent (chitchat/security/followup/ambiguous/off_topic) and language before answering, so a
   greeting gets a brief honest reply (no retrieval), an ambiguous message gets a clarifying
   question instead of a guess, and an off-topic message gets a polite redirect — never an
-  uncited answer. A bounded, per-conversation memory (topics/entities/OWASP edition/open
-  questions, encrypted) lets a follow-up question be understood without the user repeating
+  uncited answer. A bounded, per-conversation memory (topics/entities/open questions,
+  encrypted) lets a follow-up question be understood without the user repeating
   context. Security/follow-up questions still run the full cited RAG pipeline unchanged.
+  The same step also answers a fixed set of identity/capability/privacy questions about
+  the assistant itself (e.g. "who are you", "is my data private") deterministically — no
+  LLM call, so no risk of an invented capability — with the capabilities list generated
+  from the features actually enabled.
   - *Acceptance*: measured on the dialogue-based golden set v2 (`eval/golden_set_v2.jsonl`) —
     intent accuracy, conversational reply rate and router latency floors, see TRD §6.
-- **F5 — Authentication**: email/password sign-up, email verification, login, logout.
+- **F5 — Authentication**: accounts are admin-created, or self-registered through a
+  one-time admin-issued invite link when the deployment is in invite mode — there is no
+  open public sign-up; plus email verification, login, logout.
   - The verification link reaches the user only by email; the API hands it to the UI only in
     local development (`ENV=dev` without SMTP), never in production.
 - **F6 — Abuse defense**: rate limiting and per-user quotas; resistance to mass fake-account signups.
@@ -87,7 +93,7 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   - *Data residency*: the Azure OpenAI deployment uses the **GlobalStandard** SKU (the
     EU-only DataZoneStandard quota is 0 in every EU region for this account), so a question
     may be processed by Azure OpenAI infrastructure **outside the EU** before an answer
-    comes back — disclosed here and accepted as a risk (DEBT-020,
+    comes back — disclosed here and accepted as a risk (see
     `docs/security/THREAT_MODEL.md` RISK-01), re-checked at Phases 14/15.
 
 ### 5.2 Later / optional
@@ -96,11 +102,13 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   pipeline (not built; distinct from the Phase 14 conversational router in F8, which classifies
   intent rather than decomposing a query).
 - Difficulty-based model routing to a stronger Azure OpenAI reasoning model — evaluated and
-  discarded (DEC-068, 2026-11-28): a 30-dialogue side-by-side showed a quality tie between
+  discarded (2026-11-28): a 30-dialogue side-by-side showed a quality tie between
   `gpt-4.1-mini` and `gpt-5-mini` at ~3.2× the cost; revisit only if a future model shows a real
   quality gain.
 - Figure/diagram captioning during ingestion (vision model).
-- Semantic caching for cost/latency — moved to Phase 15 (block cache-A).
+- Exact-match, permission-safe answer cache for cost/latency: built, not yet switched on.
+- Per-conversation model choice (a model catalogue + a picker in the chat composer): built,
+  not yet switched on.
 
 ## 6. Non-goals
 
@@ -117,7 +125,10 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   `LLM_PROVIDER` (see ADR phase 10): anyone running the project locally keeps the free/local path, so it
   remains the default rather than an absolute constraint of the whole system.
 - **CI/CD-first**: no deploy without passing tests and the evaluation gate; no secrets committed.
-- Corpus is **mini** (~10-20 documents) to keep cost and latency low and evaluation tractable.
+- Corpus is **mini** (v1, ~10-20 documents) by default, to keep cost and latency low and
+  evaluation tractable. An extended corpus (v2, the full OWASP Cheat Sheet Series + ASVS) has
+  been built (`scripts/fetch_corpus.py --extended`, `docs/corpus/CORPUS_VERSIONS.md`) but is
+  not yet promoted to active.
 
 ## 8. Risks
 
