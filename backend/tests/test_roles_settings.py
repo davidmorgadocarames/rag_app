@@ -319,7 +319,7 @@ def _real_project_model_ids() -> list[str]:
 
 @pytest.mark.parametrize("model_id", _real_project_model_ids())
 def test_record_heartbeat_accepts_every_real_project_model_id(model_id: str) -> None:
-    """DA-16b-8: this project's own catalogue ids (``"qwen2.5-7b"``), engine tags
+    """This project's own catalogue ids (``"qwen2.5-7b"``), engine tags
     (``"qwen2.5:7b-instruct-q4_K_M"``) and the HF-style reranker default
     (``"BAAI/bge-reranker-base"``) must all pass -- the hardware hostname/path heuristic
     rejected two of these; the dedicated model-id shape must not."""
