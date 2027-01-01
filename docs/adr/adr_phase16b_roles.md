@@ -34,6 +34,12 @@ second queue mechanism.
   is decided purely by the row's own `last_seen_at` (same "no external signal decides
   staleness" contract the `jobs` table's lease already uses) — a dead process's row simply
   ages out of `active_roles()`'s result, nothing prunes it as part of this feature.
+- `record_heartbeat`'s `hardware` argument is validated against a fixed key allow-list
+  (`cpu`/`cpu_count`/`ram_gib`/`ram_gb`/`gpu`/`gpu_vram_gb` — the existing
+  `rag_app.eval.latency.machine_info()` hardware-fact shape); `models` entries must be
+  non-empty strings. Both checks run before any SQL, so a rejected payload never reaches
+  the table `secrag_backup` can read. `record_heartbeat`/`active_roles` never commit the
+  caller's session — the caller (the future periodic-tick entrypoint) owns that boundary.
 - No sharding, no P2P, no microservices split: this is a modular monolith running the same
   image under two different capability flags. A replica is for HA/throughput only, never for
   read routing (every replica can serve any request).
@@ -61,10 +67,11 @@ finished:
    `SECRAG_ROLE=worker` today has no effect.
 4. **The deployment-manifest side (worker Deployment, compose role file, per-role memory
    measurement) is separate, later work that depends on this one.**
-5. **The `models`/`hardware` JSON payloads are not key-whitelisted yet.** `record_heartbeat`
-   stores whatever dict it is given; restricting them to a fixed set of keys belongs with the
-   entrypoint wiring that first produces real payloads, so the whitelist matches what is
-   actually sent.
+5. **No process entrypoint reads `SECRAG_ROLE`, starts the worker loop or calls
+   `record_heartbeat` yet** (no `rag_app.api.app`/Dockerfile/CLI change in this round) —
+   that wiring is tightly coupled to item 1 above (the same entrypoint round that switches
+   `stream_v2` to an enqueue call is the natural place to add the startup/periodic
+   heartbeat tick too) and is deferred with it.
 
 ## Consequences
 
