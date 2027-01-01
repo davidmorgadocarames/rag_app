@@ -10,6 +10,7 @@ import datetime as dt
 import uuid
 from collections.abc import Iterator
 
+import pyotp
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -103,11 +104,18 @@ def _user_headers_with_prior_login(
     reads THIS column, never ``users.last_login_at`` (which ``create_session`` has already
     stamped with "now" by the time any route runs). ``prior_days_ago=None`` leaves it
     ``NULL`` (first-ever login, ``account_inactivity_notice`` falls back to the account's
-    own ``created_at``)."""
+    own ``created_at``).
+
+    The login-MFA gate now refuses every route for an unenrolled account or an unverified
+    session, same as ``_user_headers`` above -- this helper's session needs both too."""
+    from conftest import ensure_mfa_enrolled
+
     email = f"inactive-user-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_verified_user(session, email, "correct horse battery staple 9", role="user")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw)
         session.commit()
     if prior_days_ago is not None:
         with db_engine.begin() as conn:
@@ -177,6 +185,11 @@ def test_notice_still_shows_after_an_mfa_step_up_rotates_the_session(db_engine: 
     raw = headers["Cookie"].split(f"{SESSION_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
     with Session(db_engine) as session:
         new_raw = rotate(session, raw)
+        assert new_raw is not None
+        # Same call sequence as the real route (rag_app.api.admin.mfa_step_up): rotate()
+        # never sets mfa_verified_at on the new session itself, so the route always marks it
+        # right after -- otherwise the brand-new session would fail the login-MFA gate.
+        set_mfa_verified(session, new_raw)
         session.commit()
     assert new_raw is not None
     csrf = csrf_token(get_settings().csrf_secret, new_raw)
@@ -210,18 +223,31 @@ def test_login_after_long_inactivity_shows_the_notice_on_its_first_call(
     ``users.last_login_at`` with "now" (``rag_app.sessions.create_session``) BEFORE this
     test's own call to ``GET /account/inactivity-notice``; the notice must still reflect
     the inactivity that existed immediately BEFORE this login, not the just-stamped value,
-    or it would never show "on next login" at all (the bug)."""
+    or it would never show "on next login" at all (the bug).
+
+    The login-MFA gate now refuses every route, including this one, until the account has
+    MFA enrolled and the session has completed its own login-time proof -- so the browser-
+    like flow here also completes the real ``/auth/login/mfa`` step, same as
+    ``security/test_mfa_login.py::test_login_mfa_with_a_valid_totp_code_completes_the_login``.
+    """
+    from conftest import ensure_mfa_enrolled
+
     client = _client()
     email = f"inactive-real-login-{uuid.uuid4().hex[:10]}@example.test"
     password = "correct horse battery staple 9"
     with Session(db_engine) as session:
         user = create_verified_user(session, email, password, role="user")
         user_id = user.id
+        secret = ensure_mfa_enrolled(session, user_id)
         session.commit()
     _set_reference(db_engine, user_id, days_ago=95)  # the account's last login was 95 days ago
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200, login.text
-    # TestClient's own cookie jar already holds the session the login response just set.
+    assert login.json()["mfa_required"] is True
+    csrf = {CSRF_HEADER_NAME: login.cookies.get(CSRF_COOKIE_NAME)}
+    verify = client.post("/auth/login/mfa", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    assert verify.status_code == 200, verify.text
+    # TestClient's own cookie jar already holds the session the verify response just completed.
     response = client.get("/account/inactivity-notice")
     assert response.status_code == 200, response.text
     notice = response.json()["notice"]
