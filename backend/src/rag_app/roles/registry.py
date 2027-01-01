@@ -11,7 +11,10 @@ whatever process starts a role.
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import json
+import math
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Final
@@ -29,6 +32,22 @@ from rag_app.settings.roles import Role
 _ALLOWED_HARDWARE_KEYS: Final[frozenset[str]] = frozenset(
     {"cpu", "cpu_count", "ram_gib", "ram_gb", "gpu", "gpu_vram_gb"}
 )
+# Each key is still checked for VALUE shape, not just presence: a key name passing the
+# allow-list says nothing about what a caller put inside it.
+_SHORT_PLAIN_STRING_HARDWARE_KEYS: Final[frozenset[str]] = frozenset({"cpu", "gpu"})
+_BOUNDED_NUMBER_HARDWARE_KEYS: Final[dict[str, tuple[float, float]]] = {
+    "cpu_count": (1, 1024),
+    "ram_gib": (0, 100_000),
+    "ram_gb": (0, 100_000),
+    "gpu_vram_gb": (0, 1024),
+}
+_MAX_STRING_VALUE_LEN: Final[int] = 256
+# A value composed only of dot-separated labels (letters/digits/hyphens) looks like a
+# hostname/FQDN, never a plain hardware-fact string (those use spaces/parens/commas).
+_HOSTNAME_LIKE_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
+)
 
 
 class DisallowedHardwareKeyError(ValueError):
@@ -37,9 +56,56 @@ class DisallowedHardwareKeyError(ValueError):
     `secrag_backup` can read."""
 
 
+class DisallowedHardwareValueError(ValueError):
+    """Raised when an allow-listed hardware key's VALUE is the wrong type, out of bounds,
+    too long, or shaped like a hostname/IP address/filesystem path -- passing the key
+    allow-list says nothing about what a caller put inside an allowed key."""
+
+
 class InvalidModelEntryError(ValueError):
-    """Raised when ``models`` contains anything other than a non-empty string -- the column
-    stores model identifiers (e.g. ``"qwen2.5:7b"``), never arbitrary objects."""
+    """Raised when ``models`` contains anything other than a short, plain, non-empty
+    string -- the column stores model identifiers (e.g. ``"qwen2.5:7b"``), never
+    arbitrary objects, oversized text, or a hostname/IP/path-shaped value."""
+
+
+def _looks_like_network_address_or_path(value: str) -> bool:
+    if "/" in value or "\\" in value:
+        return True
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        return True
+    return bool(_HOSTNAME_LIKE_RE.fullmatch(value))
+
+
+def _validate_short_plain_string(
+    label: str, value: Any, error_cls: type[ValueError] = DisallowedHardwareValueError
+) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise error_cls(f"{label} must be a non-empty string, got {value!r}")
+    if len(value) > _MAX_STRING_VALUE_LEN:
+        raise error_cls(f"{label} exceeds the maximum length of {_MAX_STRING_VALUE_LEN} characters")
+    if _looks_like_network_address_or_path(value):
+        raise error_cls(
+            f"{label} looks like a hostname, IP address or filesystem path, not a plain"
+            " hardware-fact string"
+        )
+
+
+def _validate_bounded_number(key: str, value: Any) -> None:
+    # `bool` is a subclass of `int` in Python -- `isinstance(True, int)` is `True` -- so a
+    # bool must be rejected explicitly, before the general numeric-type check.
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise DisallowedHardwareValueError(f"{key!r} must be a number, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise DisallowedHardwareValueError(f"{key!r} must be a finite number, got {value!r}")
+    low, high = _BOUNDED_NUMBER_HARDWARE_KEYS[key]
+    if not (low <= value <= high):
+        raise DisallowedHardwareValueError(
+            f"{key!r}={value!r} is outside the allowed range [{low}, {high}]"
+        )
 
 
 def _validate_hardware(hardware: dict[str, Any]) -> None:
@@ -49,12 +115,16 @@ def _validate_hardware(hardware: dict[str, Any]) -> None:
             f"hardware key(s) not allow-listed: {sorted(unknown)};"
             f" allowed: {sorted(_ALLOWED_HARDWARE_KEYS)}"
         )
+    for key, value in hardware.items():
+        if key in _SHORT_PLAIN_STRING_HARDWARE_KEYS:
+            _validate_short_plain_string(f"hardware[{key!r}]", value)
+        else:
+            _validate_bounded_number(key, value)
 
 
 def _validate_models(models: list[str]) -> None:
     for entry in models:
-        if not isinstance(entry, str) or not entry.strip():
-            raise InvalidModelEntryError(f"models must be non-empty strings, got {entry!r}")
+        _validate_short_plain_string("a models entry", entry, error_cls=InvalidModelEntryError)
 
 
 @dataclass(frozen=True)

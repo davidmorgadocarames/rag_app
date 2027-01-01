@@ -180,3 +180,117 @@ def test_record_heartbeat_never_commits_the_caller_session() -> None:
     session = _RecordingSession()
     registry.record_heartbeat(session, uuid.uuid4(), "all", "v1", [], {})
     assert session.committed is False
+
+
+# --- hardware/model VALUE validation: passing the key allow-list is not enough ------------
+
+
+@pytest.mark.parametrize(
+    "hardware",
+    [
+        {"cpu": "my-internal-hostname.example.com"},  # FQDN-shaped
+        {"cpu": "192.168.1.50"},  # IPv4
+        {"gpu": "2001:db8::1"},  # IPv6
+        {"gpu": "::1"},  # IPv6 loopback
+        {"cpu": "/etc/passwd-ish-path/secret"},  # POSIX path
+        {"cpu": "C:\\Users\\someone\\private-data"},  # Windows path
+        {"gpu": "x" * 300},  # 300-char string, over the length cap
+        {"cpu": ""},  # empty
+        {"cpu": "   "},  # whitespace-only
+        {"cpu": 123},  # wrong type
+        {"gpu": None},  # wrong type
+    ],
+)
+def test_record_heartbeat_rejects_a_network_or_path_or_malformed_string_value(
+    hardware: dict[str, object],
+) -> None:
+    with pytest.raises(registry.DisallowedHardwareValueError):
+        registry.record_heartbeat(
+            _NoSession(),
+            uuid.uuid4(),
+            "worker",
+            "v1",
+            [],
+            hardware,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "hardware",
+    [
+        {"cpu_count": True},  # bool is an int subclass in Python -- must not pass as a count
+        {"ram_gib": False},
+        {"ram_gib": float("nan")},
+        {"ram_gb": float("inf")},
+        {"gpu_vram_gb": float("-inf")},
+        {"cpu_count": -1},  # negative
+        {"ram_gb": -0.5},
+        {"cpu_count": 0},  # below the minimum of 1
+        {"cpu_count": 100_000},  # above the maximum of 1024
+        {"gpu_vram_gb": 999_999},
+        {"ram_gib": "16"},  # numeric-looking string is still the wrong type
+        {"ram_gb": [16]},
+        {"cpu_count": {"n": 8}},
+    ],
+)
+def test_record_heartbeat_rejects_a_malformed_or_out_of_range_numeric_value(
+    hardware: dict[str, object],
+) -> None:
+    with pytest.raises(registry.DisallowedHardwareValueError):
+        registry.record_heartbeat(
+            _NoSession(),
+            uuid.uuid4(),
+            "worker",
+            "v1",
+            [],
+            hardware,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "hardware",
+    [
+        {"cpu": "AMD Ryzen™ 9 5900X 12-Core Processor"},  # unicode, not network/path-shaped
+        {"gpu": "NVIDIA GeForce RTX 3090, 24576 MiB"},
+        {"cpu_count": 16},
+        {"ram_gib": 0},  # zero RAM is a valid (if unusual) edge value, not rejected
+        {"gpu_vram_gb": 0.0},
+    ],
+)
+def test_record_heartbeat_accepts_plausible_hardware_values_including_unicode(
+    hardware: dict[str, object],
+) -> None:
+    session = _RecordingSession()
+    registry.record_heartbeat(
+        session,
+        uuid.uuid4(),
+        "all",
+        "v1",
+        [],
+        hardware,  # type: ignore[arg-type]
+    )
+    assert session.execute_calls == 1
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        ["192.168.1.50"],
+        ["model-host.example.com"],
+        ["/opt/models/secret"],
+        ["x" * 300],
+        ["qwen2.5:7b", "2001:db8::1"],  # one bad entry among good ones still rejects
+    ],
+)
+def test_record_heartbeat_applies_the_same_value_discipline_to_model_entries(
+    models: list[object],
+) -> None:
+    with pytest.raises(registry.InvalidModelEntryError):
+        registry.record_heartbeat(
+            _NoSession(),
+            uuid.uuid4(),
+            "worker",
+            "v1",
+            models,
+            {},  # type: ignore[arg-type]
+        )
