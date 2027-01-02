@@ -1301,7 +1301,10 @@ def admin_create_user(
     settings = get_settings()
     if not reserve_new_account(session, settings.new_account_daily_cap):
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
-        audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+        # Telemetry-only: `reserve_new_account` already committed its own cap check above,
+        # so a failure writing just this audit row must never turn the already-decided 429
+        # into an unrelated 500.
+        audit.record_event_safe(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
         session.commit()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
 
@@ -1563,7 +1566,11 @@ def _audit_department_change(
 def _flush_department_change(session: Session) -> None:
     """DA-21-B-8: a concurrent identical grant/request loses on the table's own unique key
     and gets a 409, never an unhandled 500. Flushed explicitly (not left to commit) so the
-    conflict surfaces before any session is revoked."""
+    conflict surfaces before any session is revoked -- and called by every caller
+    IMMEDIATELY after its own ``add``/``delete``, before any other write helper runs (e.g.
+    one that queries or flushes the session for its own bookkeeping): that helper's own
+    flush would otherwise be the first one to hit this table's unique key, unprotected by
+    this function's `except` at all."""
     try:
         session.flush()
     except IntegrityError as exc:
@@ -1715,6 +1722,11 @@ def admin_assign_department(
                 user_id=user_id, department_id=department.id, requested_by_admin_id=admin.id
             )
         )
+        # Flush (and convert a race on this table to 409) BEFORE anything else touches the
+        # session: a write helper called afterwards may do its own querying/flushing for
+        # unrelated bookkeeping, and that must never be the point where THIS table's own
+        # race first surfaces, unprotected, to the caller.
+        _flush_department_change(session)
         _audit_department_change(
             session,
             admin_id=admin.id,
@@ -1723,13 +1735,13 @@ def admin_assign_department(
             action="request_department",
             event_result="department_requested",
         )
-        _flush_department_change(session)
         session.commit()
         return AdminDepartmentChangeResponse(
             detail="Pending a second admin's approval.", active=False
         )
 
     session.add(UserDepartment(user_id=user_id, department_id=department.id))
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1738,7 +1750,6 @@ def admin_assign_department(
         action="assign_department",
         event_result="department_assigned",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department assigned.", active=True)
@@ -1791,6 +1802,9 @@ def admin_approve_department(
     assert department is not None  # FK + the row lock above: it cannot vanish mid-request
     session.delete(pending)
     session.add(UserDepartment(user_id=user_id, department_id=department_id))
+    # Same ordering as admin_assign_department above: flush (and convert a race to 409)
+    # before any write helper gets a chance to flush this pending row unprotected.
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1799,7 +1813,6 @@ def admin_approve_department(
         action="approve_department",
         event_result="department_approved",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department approved and assigned.", active=True)
@@ -2190,7 +2203,11 @@ def mfa_step_up(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
-        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        # Telemetry-only: `mfa_locked_until` above is a read, the lockout state itself was
+        # committed earlier by `record_mfa_failure` -- a failure writing just this audit row
+        # must never turn the already-decided 429 into an unrelated 500 (same reasoning as
+        # the new-account-cap site above).
+        audit.record_event_safe(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
         session.commit()
         # T15.15.3 (DEC-129): `suspicion_reason="repeated_failures"` only here -- the
         # per-account MFA lockout guard above has already decided this account crossed its

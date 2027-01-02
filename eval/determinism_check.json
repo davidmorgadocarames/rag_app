@@ -1,0 +1,166 @@
+{
+  "n": 17,
+  "stable": [
+    "oscmd-defend",
+    "oscmd-primary",
+    "injection-rank-2021",
+    "injection-rank-2025",
+    "bac-rank-2021",
+    "neg-cisco",
+    "neg-capital",
+    "neg-nginx",
+    "neg-iam",
+    "neg-no-chunks"
+  ],
+  "differs": [
+    "sqli-prevent",
+    "sqli-prepared",
+    "sqli-least-priv",
+    "injection-what",
+    "bac-prevent"
+  ],
+  "skipped_scripted": [
+    "neg-unsupported-claim",
+    "neg-contradictory-evidence"
+  ],
+  "errored": [],
+  "repeats_should_join_exams": true,
+  "items": [
+    {
+      "item_id": "sqli-prevent",
+      "status": "differs",
+      "ranking_stable": true,
+      "text_stable": false,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "sqli-prepared",
+      "status": "differs",
+      "ranking_stable": true,
+      "text_stable": false,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "sqli-least-priv",
+      "status": "differs",
+      "ranking_stable": true,
+      "text_stable": false,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "oscmd-defend",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "oscmd-primary",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "injection-what",
+      "status": "differs",
+      "ranking_stable": true,
+      "text_stable": false,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "injection-rank-2021",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "injection-rank-2025",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "bac-prevent",
+      "status": "differs",
+      "ranking_stable": true,
+      "text_stable": false,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "bac-rank-2021",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-cisco",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-capital",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-nginx",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-iam",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-no-chunks",
+      "status": "stable",
+      "ranking_stable": true,
+      "text_stable": true,
+      "citation_set_stable": true,
+      "detail": null
+    },
+    {
+      "item_id": "neg-unsupported-claim",
+      "status": "skipped_scripted",
+      "ranking_stable": null,
+      "text_stable": null,
+      "citation_set_stable": null,
+      "detail": null
+    },
+    {
+      "item_id": "neg-contradictory-evidence",
+      "status": "skipped_scripted",
+      "ranking_stable": null,
+      "text_stable": null,
+      "citation_set_stable": null,
+      "detail": null
+    }
+  ]
+}
