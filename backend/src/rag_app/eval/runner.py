@@ -297,7 +297,11 @@ def evaluate_dialogues(
     from rag_app.assistant.fast_path import generate_chitchat_reply
     from rag_app.assistant.memory import format_last_turn, summarize_turn
     from rag_app.assistant.output_guard import guard_reply
-    from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
+    from rag_app.assistant.replies import (
+        clarifying_reply,
+        generate_offtopic_reply,
+        unsupported_language_reply,
+    )
     from rag_app.eval.judge import judge_correctness, judge_no_claims
     from rag_app.generation import Answer, _coverage_followup_answer, answer_from_chunks
     from rag_app.indexing import get_active_corpus_version
@@ -363,6 +367,11 @@ def evaluate_dialogues(
                 observed_intent = decision.intent
                 used_fast_path = decision.used_fast_path
                 router_latency_s = decision.router_latency_s
+                # A message with positive evidence of a language that is neither English nor
+                # Spanish still gets a normal answer attempt below -- the fixed, bilingual
+                # notice is APPENDED to whatever reply comes back, through every
+                # `guard_reply` call (and `answer_from_chunks`) below.
+                notice = unsupported_language_reply() if decision.unsupported_language else None
 
                 # T14.3.1/T14.3.3/T14.3.4 (block 14-D1): the THIRD entry point for the
                 # chitchat/ambiguous/off_topic conversational replies -- same dispatch as
@@ -371,7 +380,11 @@ def evaluate_dialogues(
                 if decision.intent == "chitchat":
                     reply = generate_chitchat_reply(chat, turn.message, decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="chitchat", language=decision.language, citation_count=0
+                        reply,
+                        kind="chitchat",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
@@ -380,14 +393,22 @@ def evaluate_dialogues(
                     # more -- see `assistant.replies.clarifying_reply`'s own docstring.
                     reply = clarifying_reply(decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="clarification", language=decision.language, citation_count=0
+                        reply,
+                        kind="clarification",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
                 elif decision.intent == "off_topic":
                     reply = generate_offtopic_reply(decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="off_topic", language=decision.language, citation_count=0
+                        reply,
+                        kind="off_topic",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
@@ -417,7 +438,11 @@ def evaluate_dialogues(
                         else chat
                     )
                     answer = answer_from_chunks(
-                        turn_chat, gen_query, chunks, language=decision.language
+                        turn_chat,
+                        gen_query,
+                        chunks,
+                        language=decision.language,
+                        append_notice=notice,
                     )
             latency_s = time.perf_counter() - start
             previous_intent = observed_intent

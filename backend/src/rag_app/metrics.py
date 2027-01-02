@@ -445,6 +445,16 @@ PII_REDACTED_TOTAL = Counter(
     registry=REGISTRY,
 )
 
+OUTPUT_LANGUAGE_MISMATCH_TOTAL = Counter(
+    "secrag_output_language_mismatch_total",
+    "Replies whose detected language (rag_app.language_check.classify_language) disagreed"
+    " with the expected (router/fast-path) language -- measure-and-log only, never counted"
+    " against or used to block/regenerate the reply; labelled by the reply kind only, never"
+    " the text.",
+    ["kind"],
+    registry=REGISTRY,
+)
+
 DAILY_TOKEN_BUDGET_BLOCKED_TOTAL = Counter(
     "secrag_daily_token_budget_blocked_total",
     "Turns refused because the asking user already reached their per-day token budget"
@@ -527,6 +537,12 @@ def observe_jailbreak_blocked(pattern: str) -> None:
 def observe_pii_redacted(kinds: tuple[str, ...]) -> None:
     for kind in kinds:
         PII_REDACTED_TOTAL.labels(kind=kind).inc()
+
+
+def observe_output_language_mismatch(kind: str) -> None:
+    """Record one reply whose detected language disagreed with the expected one --
+    telemetry only, never a reason to change the reply itself."""
+    OUTPUT_LANGUAGE_MISMATCH_TOTAL.labels(kind=kind).inc()
 
 
 def observe_daily_token_budget_blocked() -> None:
