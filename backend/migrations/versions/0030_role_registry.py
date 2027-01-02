@@ -1,7 +1,7 @@
 """role_registry: role-instance heartbeat table
 
-Revision ID: 0028_role_registry
-Revises: 0027_jobs
+Revision ID: 0030_role_registry
+Revises: 0029_export_session_hash
 Create Date: 2026-12-29
 
 Written against the current head at the time this was authored (0027_jobs); a later
@@ -41,8 +41,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0028_role_registry"
-down_revision: str | None = "0027_jobs"
+revision: str = "0030_role_registry"
+down_revision: str | None = "0029_export_session_hash"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
