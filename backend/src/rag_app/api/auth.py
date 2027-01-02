@@ -27,6 +27,7 @@ from rag_app.api.schemas import (
     AccountSessionOut,
     AccountSessionsResponse,
     ChangePasswordRequest,
+    DeleteAccountRequest,
     ForgotPasswordRequest,
     LoginMfaRequest,
     LoginRequest,
@@ -1172,10 +1173,54 @@ def me(user: CurrentUserDep, session: SessionDep) -> UserOut:
     tags=["privacy"],
     dependencies=[Depends(require_csrf), Depends(rate_limit_account("delete_account"))],
 )
-def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse:
+def delete_account(
+    request: DeleteAccountRequest, http: Request, user: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
     """GDPR erasure, asynchronous (D-ER, T11.2b.2): one short transaction deletes the data key
     (crypto-shred), scrubs the email and password hash, marks the account deleted and queues
     the tombstone; the batched purger removes the remaining rows within 24 h. 202 Accepted.
+
+    Security review 2026-12-22 M1: a session cookie + CSRF token alone is no longer enough --
+    the caller proves the account's CURRENT password AND a one-time TOTP/recovery code, in
+    this SAME call. Every failure (missing/wrong password, missing/wrong/replayed code)
+    returns the SAME 403 body -- no oracle that tells an attacker which half was wrong, and
+    specifically NOT ``require_fresh_reauth``: that helper raises on a bad password alone,
+    before anything about the code is even looked at,
+    which is itself a status-code AND timing oracle once an MFA lockout is in play (a correct
+    password would additionally hit the lockout read + decrypt + TOTP computation an
+    already-raised 403 never reaches). The lockout state is read FIRST and, if locked,
+    answered with the SAME 429 regardless of the password (nothing about the account is
+    checked at all in that branch, so there is nothing left for a password to leak). Once NOT
+    locked, the password check and the code check BOTH always run, in full, before any
+    branch: ``verify_password`` against a dummy hash when the account somehow has none
+    (mirrors ``dummy_password_hash``'s own reasoning), and ``verify_totp_code_with_step``
+    against a dummy secret (``rag_app.mfa.dummy_totp_secret``) when there is no enabled
+    ``UserMfa`` record, falling back to a read-only recovery-code check
+    (``rag_app.mfa.recovery_code_valid``) -- never the atomic, STATEFUL
+    ``claim_totp_step``/``claim_recovery_code`` at this stage, so a wrong password can never
+    burn a code that was otherwise right.
+
+    **Lockout semantics (documented, not incidental; fix round 2).** The per-account
+    MFA-lockout counter (``rag_app.mfa.record_mfa_failure``/``mfa_locked_until``) counts
+    EVERY failed attempt uniformly -- wrong password, wrong code, or both -- never only code
+    failures: counting code failures alone let an attacker holding ONE still-valid code
+    brute-force the password at the generic per-route rate limiter's throughput with no
+    account-level lockout at all (the code is never consumed on ANY failure path, so it
+    never ran out). A single counter, incremented the same way whatever failed, is itself no
+    oracle (unlike splitting it by proof, which would let the lockout's OWN onset time leak
+    which half was wrong). A wrong password still never burns a valid code -- only a
+    SUCCESSFUL attempt reaches the atomic claim below. A genuine success clears this SAME
+    counter (``clear_mfa_lockout``), the same reset rule every other MFA route already
+    follows.
+
+    Only once BOTH proofs are confirmed right does the code's atomic anti-replay claim
+    (``claim_totp_step``/``claim_recovery_code``) actually run -- on THIS session, with no
+    commit of its own, so it shares the SAME transaction as ``request_erasure`` below: a 503
+    (lock/statement timeout) rolls the claim back together with the erasure's own partial
+    writes, a busy row never burns the user's one-time code, and a lost race against a
+    concurrent claim of the SAME code (both proofs genuinely right, just unlucky timing --
+    not a guess) is treated as an ordinary re-auth failure (403), never counted toward the
+    lockout, and never a 500.
 
     **Security review 2026-12-22 M2:** refuses (409, clear message) when the caller is an
     admin AND the only remaining live admin account -- same ``FOR UPDATE`` row-lock count
@@ -1186,6 +1231,73 @@ def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse
 
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
+    lock = mfa_service.mfa_locked_until(session, user.id)
+    if lock is not None and lock > dt.datetime.now(dt.UTC):
+        retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
+        metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
+        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        session.commit()
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "too many failed attempts; MFA temporarily locked",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # Password check -- ALWAYS run (constant-time, dummy hash when there is none), never
+    # short-circuited by -- or ahead of -- the code check below.
+    password_hash = user.password_hash if user.password_hash is not None else dummy_password_hash()
+    password_ok = user.password_hash is not None and verify_password(
+        request.current_password, password_hash
+    )
+
+    # Code check -- ALWAYS run too, regardless of the password result above: a dummy secret
+    # keeps the same decrypt+TOTP computation on the no-MFA-record path, and this is a
+    # READ-ONLY check (never the stateful claim) so a password failure below can never burn
+    # an otherwise-valid code.
+    record = session.get(UserMfa, user.id)
+    if record is not None and record.enabled:
+        secret = unwrap_key(record.secret_encrypted).decode()
+    else:
+        secret = mfa_service.dummy_totp_secret()
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    code_ok = step is not None
+    if not code_ok:
+        code_ok = (
+            record is not None
+            and record.enabled
+            and (mfa_service.recovery_code_valid(session, user.id, request.code))
+        )
+
+    if not (password_ok and code_ok):
+        # Every failed attempt counts toward the SAME lockout, whichever proof was wrong --
+        # a wrong password with an otherwise-valid code must NOT get a free pass to brute-
+        # force the password at the generic rate limiter's throughput alone (a still-valid
+        # code would otherwise never cost the attacker anything, since the code itself is
+        # never consumed here either way -- the claim only runs in the success branch
+        # below). One uniform counter for every failure kind is itself no oracle.
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
+        mfa_service.record_mfa_failure(session, user.id)
+        session.commit()
+        spray_guard.record_spray_failure(http, "mfa")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
+
+    # Both proofs confirmed right -- NOW, and only now, actually claim the code atomically.
+    verified = (step is not None and claim_totp_step(session, user.id, step)) or (
+        step is None and claim_recovery_code(session, user.id, request.code)
+    )
+    if not verified:
+        # Lost a race against a concurrent claim of the SAME code (X10): both proofs were
+        # genuinely right, just unlucky timing -- not a guess, so it does not count toward
+        # the lockout above. An ordinary re-auth failure, never a 500; nothing erased.
+        session.rollback()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
+
+    # A genuine success resets the SAME counter the failures above increment -- the existing
+    # rule every other MFA route already follows (`mfa_step_up`/`login_mfa`).
+    mfa_service.clear_mfa_lockout(session, user.id)
+
     try:
         if user.role == "admin":
             try:
@@ -1200,6 +1312,8 @@ def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse
         # The short transaction (or the last-admin guard's FOR UPDATE) hit its lock/statement
         # timeout (another transaction holds the row): nothing was changed (rolled back) — a
         # retryable 503, not a 500 (DA-G1-4; DA-sec-last-admin-3 for the guard).
+        # Rolls back the TOTP/recovery claim above too (never committed on its own) -- the
+        # user's code is not burned, a retry with a fresh one works.
         session.rollback()
         if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
             raise HTTPException(

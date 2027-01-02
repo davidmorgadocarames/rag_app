@@ -2307,6 +2307,82 @@ checks could not reach):**
   `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
   original account, now used by that one file alone.
 
+### Fresh re-authentication before erasure (security review finding, 2026-12-22) — password
++ one-time code in one call, same short transaction as the delete
+
+Before this change, `DELETE /account` needed only a cookie-authenticated, CSRF-protected
+session — no password, no second-factor check. This adds `DeleteAccountRequest`
+(`current_password` + `code`) and, in `delete_account`: the account's per-account MFA
+lockout is read FIRST — if locked, every request gets the SAME `429`, whatever the
+password, nothing else is even checked. Otherwise the password check and the code check
+BOTH always run in full, never short-circuiting on either one alone (a dummy password hash
+and a dummy TOTP secret keep the SAME work on a missing password/record, same discipline as
+`login()`'s own `dummy_password_hash`) — only once both are read-only confirmed right does
+the code's atomic anti-replay claim (`claim_totp_step`/`claim_recovery_code`, the SAME one
+every other MFA route uses) actually run. Every failure — missing/wrong password, missing/
+wrong/replayed code — returns the identical `403 "re-authentication required"` body; no
+part of the account changes on any failure path.
+
+**Fix round (a status-code AND timing oracle, found in review).** An earlier version of
+this change called the existing password-only re-auth helper FIRST, which raises
+immediately on a wrong password — before the lockout read, the decrypt or the TOTP
+computation. Once an account was MFA-locked, a correct password therefore returned `429`
+while a wrong password still short-circuited to `403`: a stolen session+CSRF cookie (e.g.
+via XSS) could binary-search the real password from the status code alone, with no code
+needed at all, and even before any lockout, the extra lockout-read/decrypt/TOTP work only
+ever ran on the correct-password path, a timing signal. Fixed by moving the lockout read to
+the very front (answered identically regardless of the password) and making the password
+and code checks both unconditional, combined into one outcome before any branch.
+
+**Lockout semantics (documented, not incidental; a second review round corrected this).**
+The per-account MFA-lockout counter counts EVERY failed attempt uniformly — wrong password,
+wrong code, or both — never only code failures. An earlier version counted code failures
+only, on the reasoning that a right code with a wrong password "demonstrably knew the code,
+so there is no brute-force signal". That reasoning missed the actual risk: with the code
+never consumed on a failure either way, an attacker holding ONE still-valid code (e.g. a
+leaked recovery code) could brute-force the password indefinitely at the generic per-route
+rate limiter's own throughput, with no account-level lockout ever engaging — effectively
+unlimited password guessing per stolen session. Fixed: one counter, incremented the same
+way whatever proof failed (still never the code itself — the code is only ever consumed on
+a full success, below). A single uniform counter is itself no oracle (splitting it by proof
+would let the lockout's own onset time leak which half was wrong); a genuine success clears
+it, the same reset rule every other MFA route already follows. This is the SAME per-account
+counter `/account/mfa/step-up` and `/auth/login/mfa` already share — deliberately, so an
+attacker cannot dodge or reset the budget by alternating between endpoints against the same
+account.
+
+**Same-transaction claim, never a separate commit.** The code's claim runs on the SAME
+`Session` as `request_erasure` below it, with no commit in between — a lock/statement-
+timeout 503 from the erasure's own short step rolls the claim back together with it, so the
+user's one-time code is never burned by a busy row; a retry (same or fresh code) works.
+Splitting the claim into its own, earlier commit would silently reintroduce exactly that
+failure mode.
+
+**Password-less accounts — no code branch here.** Every account gets a system-generated
+password (built elsewhere, a later/parallel change); this change's own test coverage for a
+`password_hash IS NULL` row is purely defensive (the password check always evaluates to
+false for it, by construction) — proving a 403, never a 500, not a distinct SSO/IdP
+re-auth path.
+
+**Self-reported boundaries:**
+- No dedicated audit event for a failed erasure re-auth attempt beyond the existing
+  `EVENT_MFA_STEPUP_FAILURE`/`EVENT_MFA_LOCKOUT` rows the shared lockout machinery already
+  writes — the same gap the ADR section above (login-time MFA and step-up re-authentication)
+  already flags for `require_fresh_reauth` generally, not duplicated here.
+- `backend/src/rag_app/devtools/erasure_scale.py` (the `erasure-scale` gate step) and
+  `negative_control.py` (its one-off sibling) both needed a body on their own `DELETE
+  /account` calls — fixed with a per-synthetic-user seeded RECOVERY code (never the shared
+  TOTP secret: the erasure call follows a `/auth/login/mfa` call moments earlier that claims
+  the CURRENT 30-second TOTP step, so a second TOTP claim this soon could collide with it).
+  Not run here (DB-heavy, outside this change's own verification budget) — flagged for a
+  full gate confirmation.
+- `frontend/e2e/account-delete.spec.ts` needs a DEDICATED seeded account
+  (`E2E_ERASURE_EMAIL`, no `--with-mfa`, reusing `E2E_ADMIN_PASSWORD`) wired into
+  `scripts/gate.sh`'s own e2e seed list — `lib/e2eSignupBudget.test.ts`'s own tally shows
+  the shared backend process already sits exactly at `rag_app.risk.SignupTracker`'s
+  5-signups/hour/IP ceiling, so a real `registerAndReachChat` call here was not an option.
+  The spec `test.skip`s until that one line lands in `scripts/gate.sh`.
+
 ## asvs-audit (2026-12-22) — EVENT_AUTHZ_DENIED + EVENT_UNEXPECTED_ERROR + SMTP header-injection guard (T15.24.5/6, V16.3.2/V16.3.4/V1.3.11, DEC-156)
 
 ### Decision — dedup state lives in a NEW table, never on `audit_events` itself (T15.24.5)

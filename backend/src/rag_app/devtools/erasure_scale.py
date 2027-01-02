@@ -270,13 +270,20 @@ def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
     from sqlalchemy.orm import Session
 
     from rag_app.crypto import encrypt, generate_user_key, wrap_key
-    from rag_app.db.models import Conversation, Message, User, UserKey, UserMfa
+    from rag_app.db.models import Conversation, Message, MfaRecoveryCode, User, UserKey, UserMfa
+    from rag_app.mfa import hash_recovery_code
     from rag_app.security import hash_password
 
     engine = create_engine(owner_url)
     password_hash = hash_password(PASSWORD)
     accounts: list[str] = []
-    big: list[tuple[str, Any]] = []
+    # Security review 2026-12-22 M1: DELETE /account now also needs a one-time TOTP/recovery
+    # code -- a RECOVERY code, never the shared `totp_secret`'s TOTP code: the erasure loop
+    # below claims one right after `/auth/login/mfa` already claimed that exact time step, and
+    # TOTP only changes every 30s, so a second TOTP claim this soon could collide with the
+    # first. `mfa_recovery_codes.code_hash` is unique across EVERY account, so each big user
+    # gets its OWN code (never the shared totp_secret's single value).
+    big: list[tuple[str, Any, str]] = []
     # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() now forces every account
     # through an MFA step -- every synthetic user below needs an enabled UserMfa row too, or
     # `Load._work`'s own login (and the erase loop's) would never get past it. ONE secret,
@@ -332,11 +339,15 @@ def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
                     )
                 )
                 session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
-                big.append((email, user.id))
+                erasure_code = secrets.token_hex(8)
+                session.add(
+                    MfaRecoveryCode(user_id=user.id, code_hash=hash_recovery_code(erasure_code))
+                )
+                big.append((email, user.id, erasure_code))
             session.commit()
         t0 = time.monotonic()
         with engine.begin() as conn:
-            for _email, user_id in big:
+            for _email, user_id, _erasure_code in big:
                 conn.execute(
                     text(
                         "INSERT INTO conversations (id, user_id, created_at)"
@@ -649,7 +660,7 @@ def run(args: argparse.Namespace) -> int:
         with httpx.Client(base_url=base, timeout=30) as client:
             with Load(base, seed["accounts"], args.workers, seed["totp_secret"]) as load:
                 time.sleep(args.warmup)
-                for email, uid in seed["big"]:
+                for email, uid, erasure_code in seed["big"]:
                     # T12.5.3: no Bearer -- login right before this user's own delete (the
                     # SAME client, reused sequentially: one big user at a time, never two at
                     # once); the concurrent `Load` traffic above uses its OWN client/jar per
@@ -679,8 +690,17 @@ def run(args: argparse.Namespace) -> int:
                         )
                         if mfa.status_code != 200:
                             _fail(f"login-MFA of a synthetic user: HTTP {mfa.status_code}")
+                    # Security review 2026-12-22 M1: DELETE /account now needs the current
+                    # password plus a one-time TOTP/recovery code -- the seeded RECOVERY
+                    # code (never the TOTP secret's current code, already claimed by
+                    # `/auth/login/mfa` moments ago, above). httpx 0.28 dropped `json=` from
+                    # `.delete()`'s own convenience signature; `.request("DELETE", ...)` is
+                    # the one way left to send a DELETE body.
+                    erase_body = {"current_password": PASSWORD, "code": erasure_code}
                     t = time.monotonic()
-                    r = client.delete("/account", headers=csrf, cookies=cookies)
+                    r = client.request(
+                        "DELETE", "/account", headers=csrf, cookies=cookies, json=erase_body
+                    )
                     ms = (time.monotonic() - t) * 1000
                     if r.status_code != 202:
                         _fail(f"DELETE /account: HTTP {r.status_code}")

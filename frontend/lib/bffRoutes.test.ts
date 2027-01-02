@@ -175,7 +175,7 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   verifyEmail: () => api.verifyEmail("a-token"),
   confirmPasswordReset: () => api.confirmPasswordReset("a-token", "a-new-password"),
   forgotPassword: () => api.forgotPassword("new@example.test"),
-  deleteAccount: () => api.deleteAccount(),
+  deleteAccount: () => api.deleteAccount("a-password", "123456"),
   changePassword: () => api.changePassword("a-new-password"),
   listSessions: () => api.listSessions(),
   logoutEverywhere: () => api.logoutEverywhere(),
