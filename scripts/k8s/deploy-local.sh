@@ -55,7 +55,8 @@
 #
 # Env (all optional, defaults shown):
 #   CONTROLLER_TIMEOUT=60s   CNPG_TIMEOUT=180s   CNPG_ROLES_TIMEOUT=60s   ROLES_TIMEOUT=120s
-#   MIGRATE_TIMEOUT=120s     ROLLOUT_TIMEOUT=180s
+#   MIGRATE_TIMEOUT=120s     ROLLOUT_TIMEOUT=180s   CNPG_HEAL_MIN_RESTARTS=5
+#   CNPG_HEAL_DETECT_ATTEMPTS=3   CNPG_HEAL_DETECT_POLL=2
 set -euo pipefail
 shopt -s nullglob
 
@@ -70,6 +71,7 @@ CNPG_ROLES_TIMEOUT="${CNPG_ROLES_TIMEOUT:-60s}"
 ROLES_TIMEOUT="${ROLES_TIMEOUT:-120s}"
 MIGRATE_TIMEOUT="${MIGRATE_TIMEOUT:-120s}"
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-180s}"
+CNPG_HEAL_MIN_RESTARTS="${CNPG_HEAL_MIN_RESTARTS:-5}"
 
 EXIT_USAGE=1
 EXIT_NO_CLUSTER=2
@@ -90,6 +92,7 @@ die() { echo "[deploy-local] ERROR: $*" >&2; exit "$EXIT_USAGE"; }
 usage() {
   cat <<'EOF' >&2
 usage: scripts/k8s/deploy-local.sh [--dry-run] [--trace FILE]
+       scripts/k8s/deploy-local.sh --check-cnpg-healthy
 EOF
 }
 
@@ -286,8 +289,89 @@ stage_cnpg() {
     mapfile -t files < <(awk -F: '$2 == "Cluster" || $2 == "ScheduledBackup" {print $1}' "$render_dir/index.txt")
   fi
   do_apply CNPG "${files[@]}"
-  do_check CNPG_HEALTHY "$EXIT_CNPG_NOT_HEALTHY" wait -n "$NS" --for=condition=Ready cluster/secrag-pg --timeout="$CNPG_TIMEOUT"
+  check_cnpg_healthy_with_heal
   check_cnpg_roles_reconciled
+}
+
+# cnpg_find_unhealable_replica NS CLUSTER [MIN_RESTARTS] -- prints the name of a non-primary
+# pod that looks permanently unrecoverable (its postgres container has restarted at least
+# MIN_RESTARTS times AND its logs contain pg_rewind's own "could not find common ancestor"
+# failure, the exact signature a diverged replica leaves after repeated failover drills) and
+# returns 0. The primary -- read from the Cluster's own `status.currentPrimary`, never guessed
+# from a pod-name pattern -- is NEVER a candidate, even if it happens to be the pod with the
+# most restarts. Prints nothing and returns 1 if no such pod exists, or if any kubectl read
+# fails (fail-closed: a read we could not trust never triggers a heal attempt).
+#
+# A pod can be caught transiently Running between two restarts, right after its postgres
+# container started again and before it has failed a second time -- its CURRENT logs are then
+# empty/too fresh to show the signature, even though the restart count already crossed
+# MIN_RESTARTS. Current logs are checked first (the common case: the signature is already
+# there); if not, `--previous` (the just-crashed attempt's own logs) is checked too, since that
+# attempt's failure is what actually produced the current restart count. A short, bounded
+# retry (CNPG_HEAL_DETECT_ATTEMPTS, default 3, CNPG_HEAL_DETECT_POLL seconds apart) covers the
+# remaining gap where neither log is populated yet.
+cnpg_find_unhealable_replica() {
+  local ns="$1" cluster="$2" min_restarts="${3:-$CNPG_HEAL_MIN_RESTARTS}"
+  local attempts="${CNPG_HEAL_DETECT_ATTEMPTS:-3}" poll="${CNPG_HEAL_DETECT_POLL:-2}"
+  local primary pods pod restarts logs attempt
+  primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
+  [ -n "$primary" ] || return 1
+  pods="$(kubectl -n "$ns" get pods -l "cnpg.io/cluster=$cluster" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" || return 1
+  for pod in $pods; do
+    [ "$pod" = "$primary" ] && continue
+    restarts="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="postgres")].restartCount}' 2>/dev/null)" || continue
+    [ -n "$restarts" ] && [ "$restarts" -ge "$min_restarts" ] 2>/dev/null || continue
+    for attempt in $(seq 1 "$attempts"); do
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --previous --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      [ "$attempt" -lt "$attempts" ] && sleep "$poll"
+    done
+  done
+  return 1
+}
+
+# cnpg_heal_replica NS CLUSTER POD -- deletes POD and its PVC (CNPG names the main data PVC
+# after the pod, so this forces a full re-clone from the primary instead of the ordinary
+# pg_rewind resync CNPG would otherwise retry forever). Re-checks, right here, that POD is not
+# the cluster's current primary before deleting anything -- never trusts the caller alone.
+cnpg_heal_replica() {
+  local ns="$1" cluster="$2" pod="$3" primary
+  primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
+  [ -n "$primary" ] && [ "$pod" != "$primary" ] || return 1
+  kubectl -n "$ns" delete pod "$pod" --wait=true >/dev/null 2>&1 || return 1
+  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 \
+    || { log "pod $pod was deleted but its PVC could not be deleted -- PVC $pod still exists; delete it by hand before relying on this cluster, or CNPG may recreate the pod bound to the SAME stale data"; return 1; }
+}
+
+# CNPG_HEALTHY must also handle a replica pg_rewind can never resync on its own: once that
+# happens, the ordinary `kubectl wait --for=condition=Ready` keeps timing out on every later
+# run (confirmed live: a repeated-failover drill left secrag-pg-1 diverged, requiring a
+# by-hand PVC+pod delete to recover -- see the ADR). One bounded heal attempt -- never the
+# primary -- then a single retry of the same wait; anything else (no diverged replica found,
+# or the heal/retry itself fails) fail-closes exactly as before.
+check_cnpg_healthy_with_heal() {
+  log "check: CNPG_HEALTHY"
+  trace "CHECK_CNPG_HEALTHY"
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  kubectl wait -n "$NS" --for=condition=Ready cluster/secrag-pg --timeout="$CNPG_TIMEOUT" >/dev/null 2>&1 && return 0
+  local bad_pod
+  if bad_pod="$(cnpg_find_unhealable_replica "$NS" secrag-pg)"; then
+    log "replica $bad_pod looks unrecoverable (pg_rewind could not find a common ancestor) -- re-cloning it (one bounded attempt)"
+    cnpg_heal_replica "$NS" secrag-pg "$bad_pod" \
+      || fail_closed "$EXIT_CNPG_NOT_HEALTHY" "could not re-clone replica $bad_pod"
+    kubectl wait -n "$NS" --for=condition=Ready cluster/secrag-pg --timeout="$CNPG_TIMEOUT" >/dev/null \
+      || fail_closed "$EXIT_CNPG_NOT_HEALTHY" "CNPG_HEALTHY did not reach the expected state in time even after re-cloning replica $bad_pod"
+    return 0
+  fi
+  fail_closed "$EXIT_CNPG_NOT_HEALTHY" "CNPG_HEALTHY did not reach the expected state in time"
 }
 
 # DEBT-078: the Cluster's `Ready` condition (pods up, replication caught up) reconciles on a
@@ -348,7 +432,23 @@ stage_roles_job() {
   do_check ROLES_JOB_COMPLETE "$EXIT_ROLES_JOB_FAILED" wait -n "$NS" --for=condition=Complete job/roles --timeout="$ROLES_TIMEOUT"
 }
 
+# Deletes a leftover `migrate` Job first, same pattern and same reason as stage_roles_job()'s
+# STALE_ROLES_JOB delete just above: Job specs are immutable, so `kubectl apply` rejects a
+# re-apply the moment a Job object is already there with a different spec. Unlike `roles`
+# (whose pod normally finishes in seconds), a `migrate` Job whose pod can never start (e.g. the
+# X1 placeholder image on a local cluster, ImagePullBackOff) never reaches a terminal
+# Complete/Failed condition, so `ttlSecondsAfterFinished` never fires and nothing else ever
+# removes it -- every later deploy-local.sh run against the shared k3d cluster then just waits
+# out MIGRATE_TIMEOUT against the SAME stuck object instead of applying its own. Confirmed
+# live: a stale `migrate` Job sat ImagePullBackOff for 95 minutes and fail-closed two unrelated
+# runs before a human deleted it by hand.
 stage_migrate_job() {
+  log "delete: STALE_MIGRATE_JOB"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    kubectl -n "$NS" delete job migrate --ignore-not-found --wait=true >/dev/null \
+      || fail_closed "$EXIT_MIGRATE_JOB_FAILED" "could not delete the stale migrate Job (see kubectl output above)"
+  fi
+
   local files=()
   if [ "$DRY_RUN" -eq 0 ]; then
     mapfile -t files < <(awk -F: '$2 == "Job" && $3 == "migrate" {print $1}' "$render_dir/index.txt")
@@ -383,6 +483,13 @@ main() {
       -h | --help)
         usage
         exit 0
+        ;;
+      --check-cnpg-healthy)
+        # Test-only re-entrant entry point: exercises check_cnpg_healthy_with_heal() directly
+        # against a stubbed `kubectl` on PATH, no cluster/kustomize/render_dir needed. DRY_RUN
+        # stays 0 so the real (stubbed) kubectl path runs.
+        check_cnpg_healthy_with_heal
+        exit $?
         ;;
       *)
         usage

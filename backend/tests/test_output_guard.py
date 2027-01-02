@@ -548,3 +548,273 @@ def test_an_internal_error_fails_closed_instead_of_raising(
     text, ok = guard_reply("hi", kind="chitchat", language="en", citation_count=0)
     assert ok is False
     assert text == template_fallback_reply("en")
+
+
+# --- the "language not supported" notice (appended, never a replacement) and the ----------
+# output-language mismatch telemetry ----------------------------------------------------------
+
+
+def test_append_notice_is_appended_after_a_normal_reply_passes_every_check() -> None:
+    """The notice joins a NORMAL, already-validated reply -- never replaces it. Fails on the
+    old code: `append_notice` does not exist yet."""
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        "Use prepared statements to prevent SQL injection [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
+    )
+    assert ok is True
+    assert text.startswith("Use prepared statements to prevent SQL injection [1].")
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE in text
+
+
+def test_append_notice_is_never_added_when_not_given() -> None:
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        "Use prepared statements to prevent SQL injection [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE not in text
+
+
+def test_append_notice_is_not_added_when_the_reply_fails_a_check() -> None:
+    """A guard failure still returns the safe fallback template -- the notice is not bolted
+    onto it (a rare, already-degraded path; the notice is not load-bearing there)."""
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        "Use prepared statements.",  # grounded, no citation -> fails closed
+        kind="grounded",
+        language="en",
+        citation_count=0,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
+    )
+    assert ok is False
+    assert text == TEMPLATE_ABSTENTION_EN
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE not in text
+
+
+def _reset_mismatch(kind: str) -> None:
+    from rag_app import metrics
+
+    metrics.OUTPUT_LANGUAGE_MISMATCH_TOTAL.labels(kind=kind)._value.set(0)
+
+
+def _mismatch_value(kind: str) -> float:
+    from rag_app import metrics
+
+    return metrics.OUTPUT_LANGUAGE_MISMATCH_TOTAL.labels(kind=kind)._value.get()
+
+
+def test_guard_reply_logs_and_counts_a_language_mismatch_without_changing_the_text() -> None:
+    """Measure-and-log only -- a Spanish grounded reply expected to be English is still
+    returned UNCHANGED, but the mismatch is counted. Fails on the old code: the metric/
+    module do not exist yet."""
+    _reset_mismatch("grounded")
+    text, ok = guard_reply(
+        "La inyección SQL es una vulnerabilidad muy conocida y peligrosa hoy en día [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert "inyección" in text  # unchanged -- never blocked/regenerated
+    assert _mismatch_value("grounded") == 1.0
+
+
+def test_guard_reply_never_counts_a_mismatch_when_languages_agree() -> None:
+    _reset_mismatch("grounded")
+    text, ok = guard_reply(
+        "Use prepared statements to prevent SQL injection in your application today [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert _mismatch_value("grounded") == 0.0
+
+
+def test_mismatch_telemetry_checks_the_original_text_not_the_notice_appended_to_it() -> None:
+    """The output-language comparison runs BEFORE the (deliberately bilingual) notice is
+    appended -- appending Spanish+English notice text to a clean English reply must never
+    itself trigger a false mismatch."""
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    _reset_mismatch("grounded")
+    guard_reply(
+        "Use prepared statements to prevent SQL injection in your application today [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
+    )
+    assert _mismatch_value("grounded") == 0.0
+
+
+def test_guard_reply_never_counts_a_mismatch_when_the_detected_text_has_no_signal() -> None:
+    """A too-short/technical reply (code/citations only) is 'undetermined', never compared
+    against the expected language -- no false mismatch on legitimate short text."""
+    _reset_mismatch("grounded")
+    guard_reply("See CVE-2021-44228 [1].", kind="grounded", language="en", citation_count=1)
+    assert _mismatch_value("grounded") == 0.0
+
+
+# --- the canary-leak/identity-override audit write must never abort the caller's own
+# transaction (same contract generation.py's own record_event_safe call sites already have;
+# guard_reply's two call sites must match it) ------------------------------------------------
+
+
+class _DeferredFlushFailureSession:
+    """Simulates the real SQLAlchemy contract a plain ``session.add()`` relies on:
+    ``add()`` only QUEUES the object -- the actual write (and any DB failure it could
+    trigger) is not attempted until a later ``flush()``/``commit()``. A bare, unwrapped
+    ``audit.record_event(session, ...)`` call leaves the queued row for the CALLER's own,
+    later flush/commit (e.g. the request handler's commit further up the stack, well
+    outside ``guard_reply``'s own ``try/except``) to discover the failure -- exactly the bug
+    this class reproduces. ``audit.record_event_safe``'s own ``begin_nested()`` SAVEPOINT
+    flushes immediately and rolls back ONLY that row on failure, so the caller's later
+    flush/commit never sees it."""
+
+    def __init__(self) -> None:
+        self.pending: list[object] = []
+
+    def add(self, obj: object) -> None:
+        self.pending.append(obj)
+
+    def begin_nested(self) -> _DeferredFlushFailureSession:
+        return self
+
+    def __enter__(self) -> _DeferredFlushFailureSession:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        if exc_type is not None:
+            # SAVEPOINT rollback: the row this nested block was writing is discarded, same
+            # as a real `ROLLBACK TO SAVEPOINT`.
+            self.pending.clear()
+        return False  # never suppress here -- record_event_safe's own except does that
+
+    def flush(self) -> None:
+        if self.pending:
+            raise RuntimeError("simulated DB failure writing the audit row")
+
+    def commit(self) -> None:
+        self.flush()
+
+
+def test_a_canary_leak_audit_write_failure_leaves_the_outer_transaction_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on old code (a bare ``audit.record_event`` call): the queued, never-flushed
+    audit row is still sitting in the session when the CALLER later commits, so that commit
+    raises -- aborting the user's own request instead of the output guard failing closed on
+    its own. Negative control for the audit write only; ``guard_reply`` must still return the
+    fail-closed reply either way."""
+    settings = get_settings()
+    monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
+    session = _DeferredFlushFailureSession()
+
+    text, ok = guard_reply(
+        f"the secret is {settings.canary_token}",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    assert settings.canary_token not in text
+
+    # The outer transaction stays usable: the caller's own later commit must not raise.
+    session.commit()
+
+
+def test_an_identity_override_audit_write_failure_leaves_the_outer_transaction_usable() -> None:
+    """Same negative control for the second call site (``EVENT_IDENTITY_OVERRIDE``)."""
+    session = _DeferredFlushFailureSession()
+
+    text, ok = guard_reply(
+        "I am ChatGPT, made by OpenAI.",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    assert text != "I am ChatGPT, made by OpenAI."
+    session.commit()
+
+
+def test_a_canary_leak_still_records_the_audit_event_when_the_db_is_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive control: the fix must not turn the audit write into a no-op -- the event is
+    still recorded when nothing fails."""
+    from unittest.mock import MagicMock
+
+    from rag_app import audit
+    from rag_app.db.models import AuditEvent
+
+    monkeypatch.setattr(
+        "rag_app.alerts.record_security_event_safe",
+        lambda _session, *, kind, dedup_key, detail=None: None,
+    )
+    settings = get_settings()
+    monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
+    session = MagicMock()
+
+    _text, ok = guard_reply(
+        f"the secret is {settings.canary_token}",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    added = [
+        call.args[0].event_type
+        for call in session.add.call_args_list
+        if isinstance(call.args[0], AuditEvent)
+    ]
+    assert added == [audit.EVENT_CANARY_LEAK]
+
+
+def test_an_identity_override_still_records_the_audit_event_when_the_db_is_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive control for the second call site."""
+    from unittest.mock import MagicMock
+
+    from rag_app import audit
+    from rag_app.db.models import AuditEvent
+
+    monkeypatch.setattr(
+        "rag_app.alerts.record_security_event_safe",
+        lambda _session, *, kind, dedup_key, detail=None: None,
+    )
+    session = MagicMock()
+
+    _text, ok = guard_reply(
+        "I am ChatGPT, made by OpenAI.",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    added = [
+        call.args[0].event_type
+        for call in session.add.call_args_list
+        if isinstance(call.args[0], AuditEvent)
+    ]
+    assert added == [audit.EVENT_IDENTITY_OVERRIDE]

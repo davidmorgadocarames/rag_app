@@ -31,7 +31,8 @@ mkdir -p "$out_dir"
 container_name="secrag-attack-nuclei-${RUN_ID:-$$}"
 
 attack_run_with_kill_watch "$run_dir" "$container_name" "nuclei" \
-  docker run --rm --name "$container_name" -v "$out_dir:/out:rw" "$NUCLEI_IMAGE" \
+  docker run --rm --network "$ATTACK_NETWORK" --name "$container_name" \
+  -v "$out_dir:/out:rw" "$NUCLEI_IMAGE" \
   -u "$target" -jsonl -o /out/findings.jsonl "$@"
 
 printf '%s\n' "$out_dir/findings.jsonl"

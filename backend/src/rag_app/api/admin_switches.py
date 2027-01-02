@@ -39,17 +39,25 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
   DA-15-switches-be-2-r1 once Chat/General were wired for real) so the caller is never told
   "done" for a switch with no real effect yet.
 - **Rollout** is fully wired (``rag_app.rollout``/``rag_app.switches.store``, used by
-  ``GET /me/features`` today).
+  ``GET /me/features`` today) -- and now ENFORCED too:
+  a switchable router 404s the caller when disabled (``rag_app.api.app``'s mount loop,
+  ``rag_app.rollout.require_rollout``), ``GET /me/features`` reports a per-caller
+  ``enabled_for_me``, and the assistant stops advertising a capability that is off. Only a
+  ``switchable`` registry entry can ever be a rollout target at all (every security/privacy/
+  stack/admin control is not, by construction) -- ``_is_enforced`` below reports ``True``
+  for a rollout row ONLY when its own feature id is switchable; a non-switchable id (a stale
+  row from before this block, or a direct DB edit) is reported ``enforced: false`` and
+  labelled "Ignored -- security control" in the panel (``frontend/lib/adminSwitches.ts``),
+  never "Enforced".
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
@@ -58,11 +66,11 @@ from rag_app.api.deps import SessionDep, rate_limit_account, refresh_block_ip_ca
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
-from rag_app.db.models import User
+from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS, ERASURE_RETRYABLE_SQLSTATES
 from rag_app.features import REGISTRY
-from rag_app.rollout import RolloutValidationError
+from rag_app.rollout import RolloutNotSwitchableError, RolloutValidationError, refresh_rollout_cache
 from rag_app.switches import store
-from rag_app.switches.store import SwitchValidationError, is_user_suspended
+from rag_app.switches.store import LastActiveAdminError, SwitchValidationError
 from rag_app.switches.tools import known_tool_ids
 
 router = APIRouter()
@@ -83,64 +91,40 @@ router = APIRouter()
 # switch via the same `set_switch`, but nothing in a request path checked it yet. DEBT-104
 # (block `block-ip-enforce`): now enforced for real (`rag_app.api.app`'s global middleware,
 # `rag_app.api.deps.request_ip_is_blocked`) -- removed from this tuple.
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:")
+#
+# `"models:"` was removed here (2026-12-24): `is_model_retired`
+# (`rag_app.switches.store`) is now read for real by the model catalogue -- it was never
+# true that this category had "no real target to gate yet" by the time this tuple still
+# listed it.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:",)
 
 # DEBT-104: the request-path enforcement middleware's cache (`rag_app.api.deps`) must learn
 # about a block_ip switch write immediately (`refresh_block_ip_cache`, called below) -- same
 # prefix the switch id itself is built from (`rag_app.switches.store.accounts_block_ip_id`).
 _ACCOUNTS_BLOCK_IP_PREFIX = "accounts:block_ip:"
 
+_ROLLOUT_PREFIX = "rollout:"
+
 
 def _is_enforced(switch_id: str) -> bool:
+    """A `rollout:` row is enforced ONLY when its own feature id is
+    ``switchable`` -- a non-switchable id (a stale row from before this block, or a direct
+    DB edit) is reported ``False`` here, never ``True``, exactly mirroring
+    ``rag_app.rollout.is_enabled_for``'s own "always on" rule for that case. Every other
+    category keeps the pre-existing prefix-based rule unchanged."""
+    if switch_id.startswith(_ROLLOUT_PREFIX):
+        feature_id = switch_id[len(_ROLLOUT_PREFIX) :]
+        entry = next((e for e in REGISTRY if e.id == feature_id), None)
+        return entry is not None and entry.switchable
     return not switch_id.startswith(NOT_YET_ENFORCED_PREFIXES)
 
 
-# T15.19.2 fix round 1 (DA finding 3, pre-existing gap from block 15-switches-be): this
-# generic route is an ALTERNATE way to engage the exact same `accounts:suspend_user:<id>`
-# switch the inactive-accounts feature's own automatic cycle sets
-# (`rag_app.accounts.inactivity.run_inactivity_cycle`) -- that cycle already refuses to
-# deactivate the only remaining active admin (P13-D8, same `FOR UPDATE`-locked-count guard
-# shape as `rag_app.api.admin.admin_erase_user`'s DEC-033), but an admin manually setting
-# the switch here had no equivalent check. Same guard, same lock shape, applied here too.
-_SUSPEND_USER_PREFIX = "accounts:suspend_user:"
-
-
-def _suspend_user_target_id(switch_id: str) -> uuid.UUID | None:
-    if not switch_id.startswith(_SUSPEND_USER_PREFIX):
-        return None
-    try:
-        return uuid.UUID(switch_id[len(_SUSPEND_USER_PREFIX) :])
-    except ValueError:
-        return None
-
-
-def _guard_last_active_admin(session: SessionDep, switch_id: str, mode: str) -> None:
-    """Refuses (409) to ENGAGE `accounts:suspend_user:<id>` if `<id>` is the only remaining
-    live, non-suspended admin -- mirrors `run_inactivity_cycle`'s own admin-deactivate guard
-    exactly (same row-lock-before-count shape, same "no other active admin left" rule)."""
-    if mode != "on":
-        return
-    target_id = _suspend_user_target_id(switch_id)
-    if target_id is None:
-        return
-    target = session.get(User, target_id)
-    if target is None or target.role != "admin":
-        return
-    session.execute(text("SET LOCAL lock_timeout = '2s'"))
-    session.execute(text("SET LOCAL statement_timeout = '5s'"))
-    live_admin_ids = session.scalars(
-        select(User.id).where(User.role == "admin", User.deleted_at.is_(None)).with_for_update()
-    ).all()
-    active_admin_ids = [
-        admin_id
-        for admin_id in live_admin_ids
-        if admin_id != target_id and not is_user_suspended(session, admin_id)
-    ]
-    if not active_admin_ids:
-        session.rollback()
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "cannot suspend the only remaining active admin account"
-        )
+# T15.19.2 fix round 1 (DA finding 3, pre-existing gap from block 15-switches-be) used to keep
+# its own copy of the last-active-admin guard here. Security review 2026-12-22 M2: moved into
+# ``rag_app.switches.store.guard_last_active_admin``, called from ``store.set_switch`` itself
+# -- this route inherits the check for free now (see ``admin_switches_set`` below), same as
+# every other caller of ``set_switch`` (``rag_app.api.admin_requests``,
+# ``rag_app.accounts.inactivity.run_inactivity_cycle``).
 
 
 class SwitchOut(BaseModel):
@@ -211,8 +195,13 @@ def _out(record: store.SwitchRecord) -> SwitchOut:
 )
 def admin_switches_list(session: SessionDep) -> SwitchesListResponse:
     switches = [_out(record) for record in store.list_switches(session)]
+    # Only a `switchable` entry is ever offered as a rollout target -- every
+    # security/privacy/stack/admin control (switchable defaults False) never appears here,
+    # whatever `stage`/`dev_only` it has.
     rollout_eligible = sorted(
-        entry.id for entry in REGISTRY if entry.stage == "launched" and not entry.dev_only
+        entry.id
+        for entry in REGISTRY
+        if entry.stage == "launched" and not entry.dev_only and entry.switchable
     )
     return SwitchesListResponse(
         switches=switches,
@@ -243,8 +232,10 @@ def admin_switches_set(
     FIRST (a dormant/retired/dev-only/unknown rollout target, or an invalid category/mode/
     percentage/groups combination, is refused with a 400, never written); audited (both
     ``admin_actions`` and the generic security audit log) in the SAME transaction as the
-    write, same discipline as every other mutating ``/admin/*`` route."""
-    _guard_last_active_admin(session, request.switch_id, request.mode)
+    write, same discipline as every other mutating ``/admin/*`` route. ``set_switch`` itself
+    refuses (``LastActiveAdminError``, mapped to 409 here) to engage
+    ``accounts:suspend_user:<id>`` when ``<id>`` is the only remaining active admin --
+    security review 2026-12-22 M2."""
     try:
         record = store.set_switch(
             session,
@@ -257,8 +248,29 @@ def admin_switches_set(
             percentage=request.percentage,
             groups=request.groups,
         )
+    except LastActiveAdminError as exc:
+        session.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except RolloutNotSwitchableError as exc:
+        # A well-formed request, refused on policy grounds (a security/privacy/
+        # stack/admin control, or a feature that never opted in) -- 422, distinct from the
+        # 400 every other validation failure below still gets.
+        session.rollback()
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except (SwitchValidationError, RolloutValidationError) as exc:
+        session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except OperationalError as exc:
+        # The last-admin guard's FOR UPDATE hit its lock/statement timeout: nothing was
+        # written -- the DEC-035 retryable 503, not a 500 (DA-sec-last-admin-3).
+        session.rollback()
+        if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The account is busy right now; nothing was changed. Please try again.",
+                headers={"Retry-After": str(ERASURE_RETRY_AFTER_SECONDS)},
+            ) from exc
+        raise
     record_admin_action(
         session, admin.id, "switch_set", target=request.switch_id, result=request.mode
     )
@@ -266,6 +278,9 @@ def admin_switches_set(
     if request.switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
         # DEBT-104: immediate effect -- reuses this SAME (already-committed) session.
         refresh_block_ip_cache(session)
+    if request.switch_id.startswith(_ROLLOUT_PREFIX):
+        # Same "refresh-on-write, same already-committed session" precedent as above.
+        refresh_rollout_cache(session, request.switch_id[len(_ROLLOUT_PREFIX) :])
     return SwitchActionResponse(detail="Switch set.", switch=_out(record))
 
 
@@ -299,6 +314,10 @@ def admin_switches_clear(
     if switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
         # DEBT-104: an admin unblocking an IP must take effect immediately too.
         refresh_block_ip_cache(session)
+    if switch_id.startswith(_ROLLOUT_PREFIX):
+        # Clearing a rollout row back to its implicit "on" default needs the same
+        # immediate-effect refresh as setting one.
+        refresh_rollout_cache(session, switch_id[len(_ROLLOUT_PREFIX) :])
     return ClearSwitchResponse(detail="Switch cleared.", switch_id=switch_id)
 
 

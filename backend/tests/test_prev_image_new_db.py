@@ -55,20 +55,76 @@ VERSIONS_DIR = REPO_ROOT / "backend" / "migrations" / "versions"
 MODELS_PATH = "backend/src/rag_app/db/models.py"
 
 
-def _git(args: list[str]) -> str:
+def _git_in(repo_root: Path, args: list[str]) -> str:
     result = subprocess.run(
-        ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ["git", *args], cwd=repo_root, capture_output=True, text=True, check=True
     )
     return result.stdout.strip()
 
 
-def _add_commit_for(path: Path) -> str:
-    """The real "add" commit for ``path`` (``--follow`` survives a `wt_merge.sh` rename)."""
-    rel = path.relative_to(REPO_ROOT).as_posix()
-    log = _git(["log", "--follow", "--diff-filter=A", "--format=%H", "--", rel])
-    add_commits = log.splitlines()
-    assert add_commits, f"no commit found that added {rel}"
-    return add_commits[-1]  # oldest entry in the --follow log = the real add
+def _git(args: list[str]) -> str:
+    return _git_in(REPO_ROOT, args)
+
+
+def _rename_source(repo_root: Path, parent: str, commit: str, path: str) -> str | None:
+    """If ``path`` is a rename TARGET in ``commit`` relative to this one specific ``parent``
+    (default ~50% similarity, same threshold ``--follow`` itself uses), return the OLD path
+    name; otherwise ``None``. Works the same whether ``commit`` has one parent (a standalone
+    "write new + remove old" renumber commit) or two (the renumber resolved as one side of a
+    merge, e.g. ``wt_merge.sh``/``wt_train.sh`` landing a block whose migration was renumbered
+    onto the current head during conflict resolution) -- callers probe every parent in turn."""
+    out = _git_in(
+        repo_root, ["diff-tree", "-M", "--no-commit-id", "--name-status", "-r", parent, commit]
+    )
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if parts[0].startswith("R") and len(parts) == 3 and parts[2] == path:
+            return parts[1]
+    return None
+
+
+def _add_commit_for(path: Path, repo_root: Path = REPO_ROOT, start: str = "HEAD") -> str:
+    """The real "add" commit for ``path``.
+
+    Deliberately NOT ``git log --follow``: its default (non-``--first-parent``) traversal can
+    silently lose a rename that was resolved as one side of a TWO-parent merge commit (the
+    normal shape once a block's migration gets renumbered while landing) -- probed directly
+    against this repo's own history, plain ``--follow --diff-filter=A`` returned an EMPTY
+    result for a real such case, while ``--follow --first-parent`` found it; relying on
+    "whichever parent happens to be first" is not a real fix; see
+    ``test_add_commit_for_finds_a_migration_renamed_inside_a_two_parent_merge`` for the
+    reproduction this was built against.
+
+    Also deliberately NOT a second ``git log -- <old name>`` query issued from the original
+    starting point: once a path no longer exists ANYWHERE at that starting point, it is
+    "TREESAME" (both absent) to whichever parent never had it either, so plain log silently
+    follows that unrelated parent's history instead and finds nothing -- confirmed directly
+    (``git log -- <old path>`` from the tip returned nothing, while the SAME query anchored at
+    the exact parent commit that still had the old path returned the correct, full history).
+
+    So: resolve one hop at a time, always anchored at the exact commit/parent pair where a
+    rename was just found, never by re-querying from the original starting point.
+    """
+    rel = path.relative_to(repo_root).as_posix() if path.is_absolute() else path.as_posix()
+    anchor = start
+    current = rel
+    seen: set[str] = set()
+    while True:
+        commits = _git_in(repo_root, ["log", "--format=%H", anchor, "--", current]).splitlines()
+        assert commits, f"no commit found that added {rel} (lost the trail at {current})"
+        oldest = commits[-1]
+        parents = _git_in(repo_root, ["rev-list", "--parents", "-n", "1", oldest]).split()[1:]
+        rename: tuple[str, str] | None = None  # (parent, old_path)
+        for parent in parents:
+            found = _rename_source(repo_root, parent, oldest, current)
+            if found is not None:
+                rename = (parent, found)
+                break
+        if rename is None or rename[1] in seen:
+            return oldest  # genuinely new here -- the real add commit
+        rename_parent, old_path = rename
+        seen.add(old_path)
+        anchor, current = rename_parent, old_path
 
 
 def find_base_sha(versions_dir: Path = VERSIONS_DIR) -> str:
@@ -146,36 +202,15 @@ def test_find_base_sha_predates_the_two_newest_migrations() -> None:
     )
 
 
-def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path) -> None:
-    """``find_base_sha`` relies on ``git log --follow --diff-filter=A`` pairing an old
-    migration path to its new one purely through git's content-similarity rename heuristic
-    (DA-15-migr-guard-static finding 4) -- ``tools/ops/wt_merge.sh``'s own
-    ``migrations_renumber`` never uses ``git mv``: it WRITES the new-name file and
-    ``os.remove()``s the old one, both staged and committed together in one commit
-    (``renumber_if_needed``: ``git add -A`` then a single ``git commit``). This builds a
-    throwaway temp git repo, reproduces that exact shape (small header-line diff, otherwise
-    unchanged body -- the realistic case for this repo's migrations) and proves ``--follow``
-    still resolves the renumbered path back to the ORIGINAL add commit, not the renumber
-    commit. No database needed."""
+def _run(repo: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+    return result.stdout.strip()
 
-    def run(*args: str) -> str:
-        result = subprocess.run(
-            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
-        )
-        return result.stdout.strip()
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    run("init", "-q")
-    run("config", "user.email", "test@example.com")
-    run("config", "user.name", "Test")
-
-    versions = repo / "versions"
-    versions.mkdir()
-    old_path = versions / "0001_widgets.py"
-    old_body = (
-        '"""widgets\n\nRevision ID: 0001_widgets\nRevises: \n"""\n'
-        'revision: str = "0001_widgets"\n'
+def _widget_body(rev: str) -> str:
+    return (
+        f'"""widgets\n\nRevision ID: {rev}\nRevises: \n"""\n'
+        f'revision: str = "{rev}"\n'
         "down_revision: str | None = None\n\n"
         "from alembic import op\n\n\n"
         "def upgrade() -> None:\n"
@@ -183,36 +218,117 @@ def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path
         "def downgrade() -> None:\n"
         '    op.execute("DROP TABLE widgets")\n'
     )
-    old_path.write_text(old_body, encoding="utf-8")
-    run("add", "-A")
-    run("commit", "-q", "-m", "add 0001_widgets")
-    add_commit = run("rev-parse", "HEAD")
+
+
+def _init_toy_repo(repo: Path) -> None:
+    repo.mkdir()
+    _run(repo, "init", "-q")
+    _run(repo, "config", "user.email", "test@example.com")
+    _run(repo, "config", "user.name", "Test")
+    (repo / "versions").mkdir()
+
+
+def test_add_commit_for_finds_a_never_renamed_file(tmp_path: Path) -> None:
+    """Baseline/edge case: the newest migration is unchanged (never renamed) -- the plain,
+    overwhelmingly common case. :func:`_add_commit_for` must resolve straight to its own
+    single add commit, not walk anywhere."""
+    repo = tmp_path / "repo"
+    _init_toy_repo(repo)
+    path = repo / "versions" / "0001_widgets.py"
+    path.write_text(_widget_body("0001_widgets"), encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "add 0001_widgets")
+    add_commit = _run(repo, "rev-parse", "HEAD")
+
+    resolved = _add_commit_for(Path("versions/0001_widgets.py"), repo_root=repo)
+    assert resolved == add_commit
+
+
+def test_add_commit_for_survives_a_single_parent_renumber_commit(tmp_path: Path) -> None:
+    """``tools/ops/wt_merge.sh``'s own ``migrations_renumber`` never uses ``git mv``: it
+    WRITES the new-name file and ``os.remove()``s the old one, both staged and committed
+    together in one, single-parent commit (``renumber_if_needed``: ``git add -A`` then one
+    ``git commit``). Proves :func:`_add_commit_for` still resolves the renumbered path back to
+    the ORIGINAL add commit, not the renumber commit itself. No database needed."""
+    repo = tmp_path / "repo"
+    _init_toy_repo(repo)
+
+    old_path = repo / "versions" / "0001_widgets.py"
+    old_path.write_text(_widget_body("0001_widgets"), encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "add 0001_widgets")
+    add_commit = _run(repo, "rev-parse", "HEAD")
 
     # Unrelated intervening history, same as a real repo between a migration's addition and
     # a later merge/renumber.
-    (versions / "NOTES.md").write_text("notes\n", encoding="utf-8")
-    run("add", "-A")
-    run("commit", "-q", "-m", "unrelated change")
+    (repo / "versions" / "NOTES.md").write_text("notes\n", encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "unrelated change")
 
     # Simulate migrations_renumber(): write the new-name file (only the header lines
     # change), os.remove the old one, stage + commit BOTH in one commit -- never `git mv`.
-    new_path = versions / "0002_widgets.py"
-    new_body = old_body.replace("Revision ID: 0001_widgets", "Revision ID: 0002_widgets").replace(
-        'revision: str = "0001_widgets"', 'revision: str = "0002_widgets"'
-    )
-    new_path.write_text(new_body, encoding="utf-8")
+    new_path = repo / "versions" / "0002_widgets.py"
+    new_path.write_text(_widget_body("0002_widgets"), encoding="utf-8")
     old_path.unlink()
-    run("add", "-A")
-    run("commit", "-q", "-m", "chore(migrations): renumber onto next's head (wt_merge.sh)")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "chore(migrations): renumber onto next's head (wt_merge.sh)")
 
-    log = run("log", "--follow", "--diff-filter=A", "--format=%H", "--", "versions/0002_widgets.py")
-    add_commits = log.splitlines()
-    assert add_commits, "git --follow lost the rename across the renumber commit"
-    oldest = add_commits[-1]
-    assert oldest == add_commit, (
-        f"--follow resolved the renumbered file's add-commit to {oldest}, expected the"
-        f" original add commit {add_commit} -- git's rename-similarity heuristic did not"
-        " survive the write-new+remove-old renumber shape wt_merge.sh actually uses"
+    resolved = _add_commit_for(Path("versions/0002_widgets.py"), repo_root=repo)
+    assert resolved == add_commit, (
+        f"_add_commit_for resolved the renumbered file's add-commit to {resolved}, expected"
+        f" the original add commit {add_commit}"
+    )
+
+
+def test_add_commit_for_finds_a_migration_renamed_inside_a_two_parent_merge(tmp_path: Path) -> None:
+    """The real shape that broke plain ``git log --follow`` (confirmed directly against this
+    block's own history -- see :func:`_add_commit_for`'s docstring): a block adds a migration
+    under its own number on its own branch; ``next`` never has that file at all under any
+    name; landing the block renumbers it as PART OF the merge commit's own conflict
+    resolution (a ``git mv``-equivalent rename resolved on one, two-parent merge commit), not
+    as a separate follow-up commit. Proves :func:`_add_commit_for` still finds the original,
+    single-parent add commit through that merge."""
+    repo = tmp_path / "repo"
+    _init_toy_repo(repo)
+    (repo / "README.md").write_text("root\n", encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "root")
+    root = _run(repo, "rev-parse", "HEAD")
+
+    # "next" side: moves on with its own, unrelated migration -- never touches this one.
+    _run(repo, "checkout", "-q", "-b", "next")
+    (repo / "versions" / "0005_other.py").write_text("other\n", encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "next: unrelated migration 0005")
+
+    # block's own branch: adds its migration under its OWN number. Git never tracks an empty
+    # "versions" dir, so checking out `root` alone does not materialize it -- recreate it.
+    _run(repo, "checkout", "-q", "-b", "block", root)
+    old_path = repo / "versions" / "0003_widgets.py"
+    old_path.parent.mkdir(exist_ok=True)
+    old_path.write_text(_widget_body("0003_widgets"), encoding="utf-8")
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "feat: add 0003_widgets")
+    add_commit = _run(repo, "rev-parse", "HEAD")
+
+    # Land: merge next in, resolving the clash by renumbering ONLY as part of the merge
+    # commit itself (two parents) -- never a follow-up commit.
+    _run(repo, "merge", "-q", "--no-ff", "--no-commit", "next")
+    new_path = repo / "versions" / "0006_widgets.py"
+    new_path.write_text(_widget_body("0006_widgets"), encoding="utf-8")
+    old_path.unlink()
+    _run(repo, "add", "-A")
+    _run(repo, "commit", "-q", "-m", "merge: next into block (renumber 0003->0006)")
+    merge_commit = _run(repo, "rev-parse", "HEAD")
+    parents = _run(repo, "rev-list", "--parents", "-n", "1", merge_commit).split()[1:]
+    assert len(parents) == 2, "expected a real two-parent merge commit"
+
+    resolved = _add_commit_for(Path("versions/0006_widgets.py"), repo_root=repo)
+    assert resolved == add_commit, (
+        f"_add_commit_for resolved the merge-renumbered file's add-commit to {resolved},"
+        f" expected the original single-parent add commit {add_commit} -- this is the exact"
+        " shape plain `git log --follow` (without --first-parent) lost on this repo's own"
+        " history"
     )
 
 
@@ -233,12 +349,22 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     block's own assertions need updating to match, same as THIS merge did for 0018/0020
     (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
     of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    again, same as it had before 0018 dropped out `MfaLockout`).
+
+    Slides forward once more: a later migration adds a boolean flag to the existing
+    ``Chunk`` class (same commit also edits ``db/models.py``), becoming the new newest
+    model-touching migration. The actual second-newest model-touching migration turns out to
+    be 0024 (adds ``Department``/``UserDepartment``/``DepartmentGrantPending``), NOT 0021 --
+    0024 also edited ``db/models.py`` in its own add-commit and sorts after 0021 by file name,
+    so it is found first by the newest-first walk. The "previous image" now predates
+    ``Department`` but keeps every earlier addition (``RequestLog``, ``DataExport``,
+    ``Switch``), same "slides forward" pattern as every earlier note above."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "DataExport")
+    assert hasattr(old, "RequestLog")
+    assert not hasattr(old, "Department")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

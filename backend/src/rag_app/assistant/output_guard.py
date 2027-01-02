@@ -70,6 +70,7 @@ from rag_app.assistant.identity import identity_reply
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
 from rag_app.guardrails import contains_canary, redact_personal_data, strip_links
+from rag_app.language_check import classify_language
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -285,6 +286,7 @@ def guard_reply(
     language: str | None,
     citation_count: int,
     session: Session | None = None,
+    append_notice: str | None = None,
 ) -> tuple[str, bool]:
     """The one exit filter. Returns ``(text, True)`` unchanged when every check passes, or
     ``(fallback_template, False)`` on any failure -- the caller decides what, if anything, to
@@ -297,7 +299,21 @@ def guard_reply(
     also recorded as one ``record_security_event_safe(kind="canary_leak", ...)`` occurrence,
     same storm-wide dedup as ``generation.py``'s own two raw-reply canary checks. ``None``
     (the default -- every existing caller/test that does not pass it) skips the alert
-    silently, never a behaviour change to the returned text."""
+    silently, never a behaviour change to the returned text.
+
+    **Output-language telemetry:** once every check above has PASSED, ``text``'s own
+    detected language (``language_check.classify_language``) is compared against the
+    expected ``language`` -- a disagreement is logged and counted
+    (``metrics.observe_output_language_mismatch``) but NEVER changes what is returned here
+    (measure-and-log only, no block/regenerate). Skipped when ``language`` is not
+    ``"en"``/``"es"`` (nothing to compare against).
+
+    ``append_notice`` (optional): already-approved, static text (e.g.
+    ``assistant.replies.unsupported_language_reply()``) appended AFTER every check above has
+    passed and the output-language comparison has run on the ORIGINAL ``text`` alone (so the
+    notice itself -- deliberately bilingual, not a single-language claim -- never triggers a
+    false mismatch and is never itself re-validated by the checks above, same as any other
+    already-reviewed static text this module trusts by construction)."""
     try:
         settings = get_settings()
         if contains_canary(text, settings.canary_token):
@@ -306,7 +322,7 @@ def guard_reply(
                 from rag_app.alerts import record_security_event_safe
 
                 record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
-                audit.record_event(session, audit.EVENT_CANARY_LEAK)
+                audit.record_event_safe(session, audit.EVENT_CANARY_LEAK)
             return _fallback_template(kind, language), False
         if contains_identity_override_claim(text):
             logger.warning(
@@ -318,7 +334,7 @@ def guard_reply(
                 record_security_event_safe(
                     session, kind="identity_override", dedup_key="identity_override"
                 )
-                audit.record_event(session, audit.EVENT_IDENTITY_OVERRIDE)
+                audit.record_event_safe(session, audit.EVENT_IDENTITY_OVERRIDE)
             return identity_reply(language or "en"), False
         if kind == "grounded":
             if citation_count < 1:
@@ -333,7 +349,21 @@ def guard_reply(
         redacted, pii_kinds = redact_personal_data(text)
         if pii_kinds:
             metrics.observe_pii_redacted(pii_kinds)
-        return strip_links(redacted), True
+        final_text = strip_links(redacted)
+        if language in ("en", "es"):
+            detected = classify_language(final_text)
+            if detected in ("en", "es") and detected != language:
+                logger.info(
+                    "output_guard: a %s reply's detected language (%s) did not match the"
+                    " expected one (%s)",
+                    kind,
+                    detected,
+                    language,
+                )
+                metrics.observe_output_language_mismatch(kind)
+        if append_notice:
+            final_text = f"{final_text}\n\n{append_notice}"
+        return final_text, True
     except Exception:  # noqa: BLE001 - fail closed, never raise out of the validator
         logger.exception("output_guard: unexpected error validating a %s reply", kind)
         return _fallback_template(kind, language), False

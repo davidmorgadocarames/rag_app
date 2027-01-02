@@ -70,7 +70,12 @@ from rag_app.security import (
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
-from rag_app.switches.store import is_general_lockdown_active, is_user_suspended
+from rag_app.switches.store import (
+    LastActiveAdminError,
+    guard_last_live_admin,
+    is_general_lockdown_active,
+    is_user_suspended,
+)
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -387,7 +392,10 @@ def register(
         if settings.auth_mode == "invite" and request.invite:
             if not reserve_new_account(session, settings.new_account_daily_cap):
                 metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
-                audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+                # Telemetry-only: `reserve_new_account` already committed its own cap check
+                # above, so a failure writing just this audit row must never turn the
+                # already-decided 429 into an unrelated 500.
+                audit.record_event_safe(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
                 session.commit()
                 raise HTTPException(
                     status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached"
@@ -1169,13 +1177,29 @@ def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse
     (crypto-shred), scrubs the email and password hash, marks the account deleted and queues
     the tombstone; the batched purger removes the remaining rows within 24 h. 202 Accepted.
 
+    **Security review 2026-12-22 M2:** refuses (409, clear message) when the caller is an
+    admin AND the only remaining live admin account -- same ``FOR UPDATE`` row-lock count
+    shape as ``rag_app.api.admin.admin_erase_user``'s DEC-033 guard
+    (``rag_app.switches.store.guard_last_live_admin``), so self-erase stays allowed whenever
+    at least one OTHER live admin remains, exactly like that admin-triggered route already
+    does.
+
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
     try:
+        if user.role == "admin":
+            try:
+                guard_last_live_admin(session, user.id)
+            except LastActiveAdminError as exc:
+                session.rollback()
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "cannot erase the only remaining admin account"
+                ) from exc
         request_erasure(session, user.id)
     except OperationalError as exc:
-        # The short transaction hit its lock/statement timeout (another transaction holds the
-        # user's row): nothing was changed (rolled back) — a retryable 503, not a 500 (DA-G1-4).
+        # The short transaction (or the last-admin guard's FOR UPDATE) hit its lock/statement
+        # timeout (another transaction holds the row): nothing was changed (rolled back) — a
+        # retryable 503, not a 500 (DA-G1-4; DA-sec-last-admin-3 for the guard).
         session.rollback()
         if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
             raise HTTPException(

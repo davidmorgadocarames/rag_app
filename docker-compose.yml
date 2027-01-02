@@ -145,8 +145,14 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://secrag_purger:${SECRAG_PURGER_PASSWORD:-}@db:5432/rag
       ENV: ${ENV:-prod}
+      # Same node-exporter textfile-collector directory
+      # push.sh/drill.sh write into (BACKUP_METRICS_DIR, metrics.sh) -- writable here
+      # (unlike node-exporter's own :ro mount below), so a failed/successful purge pass is
+      # also an alertable Prometheus signal, not just a log line.
+      BACKUP_METRICS_DIR: /secrag-backup-metrics
     volumes:
       - ./.tombstones:/tombstones
+      - ./deploy/prometheus/textfile-collector:/secrag-backup-metrics
     depends_on:
       db:
         condition: service_healthy

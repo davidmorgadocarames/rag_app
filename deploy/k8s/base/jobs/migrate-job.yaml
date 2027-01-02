@@ -7,6 +7,16 @@
 # (same apply-order note as roles-job.yaml; enforced by scripts/k8s/deploy-local.sh -- DA-16-B-1
 # fix, 16-B-fix -- not by Kustomize itself: `deploy-local.sh` fail-closes, exit code 6, if this
 # Job does not reach Complete in time, and never applies backend/frontend in that case).
+#
+# activeDeadlineSeconds: 1800 (30 min). This is a hard k8s-level cap on the POD's own running
+# time, separate from (and more generous than) deploy-local.sh's own `kubectl wait --timeout`
+# (MIGRATE_TIMEOUT, default 120s, shortened further for the gate's own chaos drills): a pod
+# that can never start at all (e.g. ImagePullBackOff on the X1 placeholder image, or stuck on a
+# real cluster) would otherwise run forever, blocking every later deploy-local.sh run on the
+# shared cluster until a human deletes it by hand -- confirmed live, 95 minutes, before this
+# fix. 30 min is sized generously above an actual `alembic upgrade head` run (including any
+# migration with a real data backfill over production-sized tables), never below it -- a run
+# that is genuinely still migrating must never be killed early.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -17,6 +27,7 @@ metadata:
     app.kubernetes.io/part-of: secrag
 spec:
   backoffLimit: 0
+  activeDeadlineSeconds: 1800
   ttlSecondsAfterFinished: 3600
   template:
     metadata:

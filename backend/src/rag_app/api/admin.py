@@ -615,7 +615,11 @@ def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
                 created_at=row.created_at,
             )
             for row, actor_role in rows
-        ]
+        ],
+        # A soft, clearly-separate signal, read alongside the SAME panel's own event list --
+        # never merged into `_banner_alerts`' incidents list (`/admin/alerts`, the SSE
+        # snapshot/heartbeat).
+        telemetry=_admin_action_telemetry(session),
     )
 
 
@@ -709,6 +713,98 @@ _AUDIT_ANOMALY_COUNT_SQL = """
          GROUP BY event_type, COALESCE(user_id::text, ip_hmac, target, 'unscoped')
     ) grouped
 """
+
+# --- Admin-action telemetry (soft dashboard signal, never a hard block on an admin) --------
+#
+# A SEPARATE, narrower window/threshold from AUDIT_ANOMALY_WINDOW_MINUTES/
+# AUDIT_ANOMALY_THRESHOLD above: those are calibrated for high-volume event types (failed
+# logins, CSP reports); a destructive admin action (erase a user, block an IP, suspend a
+# user, switch off a feature) is rare even during a real incident-response session -- a
+# single/few-admin install normally performs at most a couple of these per day. 5 within 10
+# minutes already means several back-to-back destructive calls from the SAME admin account,
+# well above any plausible single incident-response click-through; picked as a documented,
+# conservative default pending real production numbers (no Azure history to calibrate against
+# yet, see the block's own report).
+ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES = 10
+ADMIN_DESTRUCTIVE_ACTION_THRESHOLD = 5
+
+# Grouped by the acting admin's own user_id (``record_admin_action`` always passes one) so
+# many DIFFERENT admins, each below the threshold, never sum into a false positive -- same
+# per-group-max shape as ``_AUDIT_ANOMALY_COUNT_SQL`` above, for the same reason. Two DIFFERENT
+# destructive kinds from the SAME admin (e.g. an erase + a block-IP) sum together -- GROUP BY
+# is `user_id` alone, never also `event_type`/`target`, so the count is "how many destructive
+# actions did this admin take", not "how many of exactly one kind". The second disjunct
+# (`EXISTS ... unnest(:switch_prefixes, :switch_modes)`) matches the generic ``/admin/
+# switches`` route's own audit shape (``target = 'switch_set:<switch_id>'``, ``result =
+# <mode>``) for the SAME switches the first disjunct's ``request_action:*`` entries name --
+# see ``audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES``' own comment for why only one mode per kind
+# counts.
+_ADMIN_DESTRUCTIVE_ACTION_BURST_SQL = """
+    SELECT COALESCE(MAX(group_count), 0) FROM (
+        SELECT count(*) AS group_count
+          FROM audit_events
+         WHERE event_type = :admin_action_type
+           AND (
+             target LIKE ANY(:action_prefixes)
+             OR EXISTS (
+                 SELECT 1 FROM unnest(
+                     CAST(:switch_prefixes AS text[]), CAST(:switch_modes AS text[])
+                 ) AS sw(prefix, mode)
+                 WHERE audit_events.target LIKE sw.prefix AND audit_events.result = sw.mode
+             )
+           )
+           AND created_at > now() - make_interval(mins => :mins)
+         GROUP BY user_id
+    ) grouped
+"""
+
+
+def _admin_action_telemetry(session: Session) -> list[AdminAlertOut]:
+    """Soft signal only (telemetry, never `_banner_alerts`' incident list, never a throttle
+    on the admin making the calls): a burst of destructive admin actions -- via either the
+    request-log action route or the generic switch-set route, same effect either way -- from
+    one admin account in a short window. The message carries only an aggregate count and the
+    window -- never a target id, an admin id or any other identifying/opaque value, so it
+    cannot leak which account or record was affected.
+
+    Read-only and best-effort: a DB error here must never fail the audit panel's own read
+    (`GET /admin/audit/events`) that calls this -- caught, logged (the exception TYPE only,
+    never its content, which could otherwise echo a bound parameter), and treated as "nothing
+    to report" rather than propagating."""
+    try:
+        count = session.execute(
+            text(_ADMIN_DESTRUCTIVE_ACTION_BURST_SQL),
+            {
+                "admin_action_type": audit.EVENT_ADMIN_ACTION,
+                "action_prefixes": [f"{a}:%" for a in audit.ADMIN_DESTRUCTIVE_ACTIONS],
+                "switch_prefixes": [
+                    f"switch_set:{prefix}%"
+                    for prefix, _mode in audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES
+                ],
+                "switch_modes": [mode for _prefix, mode in audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES],
+                "mins": ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES,
+            },
+        ).scalar_one()
+    except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the read.
+        logger.warning(
+            "admin action telemetry query failed; reporting no signal: %s", type(exc).__name__
+        )
+        return []
+    if count < ADMIN_DESTRUCTIVE_ACTION_THRESHOLD:
+        return []
+    return [
+        AdminAlertOut(
+            code="admin_destructive_action_burst",
+            severity="amber",
+            message=(
+                f"{count} destructive admin action(s) (erase/block-IP/suspend/feature-off)"
+                f" from one admin account in the last"
+                f" {ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES} min. Soft signal only -- no"
+                " action was blocked."
+            ),
+            feature_ids=["admin-api"],
+        )
+    ]
 
 
 def _banner_alerts(
@@ -1170,7 +1266,10 @@ def admin_create_user(
     settings = get_settings()
     if not reserve_new_account(session, settings.new_account_daily_cap):
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
-        audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+        # Telemetry-only: `reserve_new_account` already committed its own cap check above,
+        # so a failure writing just this audit row must never turn the already-decided 429
+        # into an unrelated 500.
+        audit.record_event_safe(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
         session.commit()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
 
@@ -1432,7 +1531,11 @@ def _audit_department_change(
 def _flush_department_change(session: Session) -> None:
     """DA-21-B-8: a concurrent identical grant/request loses on the table's own unique key
     and gets a 409, never an unhandled 500. Flushed explicitly (not left to commit) so the
-    conflict surfaces before any session is revoked."""
+    conflict surfaces before any session is revoked -- and called by every caller
+    IMMEDIATELY after its own ``add``/``delete``, before any other write helper runs (e.g.
+    one that queries or flushes the session for its own bookkeeping): that helper's own
+    flush would otherwise be the first one to hit this table's unique key, unprotected by
+    this function's `except` at all."""
     try:
         session.flush()
     except IntegrityError as exc:
@@ -1584,6 +1687,11 @@ def admin_assign_department(
                 user_id=user_id, department_id=department.id, requested_by_admin_id=admin.id
             )
         )
+        # Flush (and convert a race on this table to 409) BEFORE anything else touches the
+        # session: a write helper called afterwards may do its own querying/flushing for
+        # unrelated bookkeeping, and that must never be the point where THIS table's own
+        # race first surfaces, unprotected, to the caller.
+        _flush_department_change(session)
         _audit_department_change(
             session,
             admin_id=admin.id,
@@ -1592,13 +1700,13 @@ def admin_assign_department(
             action="request_department",
             event_result="department_requested",
         )
-        _flush_department_change(session)
         session.commit()
         return AdminDepartmentChangeResponse(
             detail="Pending a second admin's approval.", active=False
         )
 
     session.add(UserDepartment(user_id=user_id, department_id=department.id))
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1607,7 +1715,6 @@ def admin_assign_department(
         action="assign_department",
         event_result="department_assigned",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department assigned.", active=True)
@@ -1660,6 +1767,9 @@ def admin_approve_department(
     assert department is not None  # FK + the row lock above: it cannot vanish mid-request
     session.delete(pending)
     session.add(UserDepartment(user_id=user_id, department_id=department_id))
+    # Same ordering as admin_assign_department above: flush (and convert a race to 409)
+    # before any write helper gets a chance to flush this pending row unprotected.
+    _flush_department_change(session)
     _audit_department_change(
         session,
         admin_id=admin.id,
@@ -1668,7 +1778,6 @@ def admin_approve_department(
         action="approve_department",
         event_result="department_approved",
     )
-    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department approved and assigned.", active=True)
@@ -2059,7 +2168,11 @@ def mfa_step_up(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
-        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        # Telemetry-only: `mfa_locked_until` above is a read, the lockout state itself was
+        # committed earlier by `record_mfa_failure` -- a failure writing just this audit row
+        # must never turn the already-decided 429 into an unrelated 500 (same reasoning as
+        # the new-account-cap site above).
+        audit.record_event_safe(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
         session.commit()
         # T15.15.3 (DEC-129): `suspicion_reason="repeated_failures"` only here -- the
         # per-account MFA lockout guard above has already decided this account crossed its

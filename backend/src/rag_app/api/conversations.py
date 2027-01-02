@@ -76,7 +76,7 @@ from rag_app.assistant.memory import (
     select_last_turn,
     summarize_turn,
 )
-from rag_app.authz import declare_owned_route, require_permission
+from rag_app.authz import declare_owned_route, record_authz_denied, require_permission
 from rag_app.config import get_settings
 from rag_app.cost import estimate_cost
 from rag_app.crypto import decrypt, encrypt, unwrap_key
@@ -206,22 +206,48 @@ def _citation_dicts(answer: Answer) -> list[dict[str, Any]]:
             "heading": c.heading,
             "version": c.version,
             "effective_date": c.effective_date,
+            "hidden_text": c.hidden_text,
+            "hidden_text_reasons": list(c.hidden_text_reasons),
         }
         for c in answer.citations
     ]
+
+
+def _record_hidden_text_citations(session: Session, user_id: uuid.UUID, answer: Answer) -> None:
+    """One audit event per flagged citation actually shown to a user this turn -- the
+    user-facing incident, never the chunk's own text (``target`` is the opaque ``chunk_uid``
+    only). Caller commits alongside the message write (same transaction, same convention as
+    every other ``audit.record_event`` call site in this codebase)."""
+    for citation in answer.citations:
+        if citation.hidden_text:
+            audit.record_event(
+                session,
+                audit.EVENT_HIDDEN_TEXT_DETECTED,
+                user_id=user_id,
+                target=citation.chunk_uid,
+                result=",".join(citation.hidden_text_reasons) or "n/a",
+            )
 
 
 # --- lookup / aggregation helpers -------------------------------------------
 
 
 def _get_owned_conversation(session: Session, user_id: uuid.UUID, conv_id: str) -> Conversation:
-    """Load a conversation the user owns, or 404 (no existence leak for others')."""
+    """Load a conversation the user owns, or 404 (no existence leak for others').
+
+    T15.24.5 (V16.3.2): a 404 for an EXISTING id the caller does not own (never the
+    malformed-UUID branch above -- that is an ordinary bad request, not an ownership probe)
+    writes a deduped ``audit.EVENT_AUTHZ_DENIED`` row -- see ``rag_app.authz.
+    record_authz_denied``."""
     try:
         cid = uuid.UUID(conv_id)
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found") from exc
     conv = session.get(Conversation, cid)
     if conv is None or conv.user_id != user_id:
+        record_authz_denied(
+            session, user_id=user_id, target="conversation_id", result="ownership_404"
+        )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
     return conv
 
@@ -747,6 +773,19 @@ def _chat_events(
             try:
                 _persist_message(session, conv, key, "assistant", payload, usage)
                 replied = True
+                # Best-effort, never breaks an already-stored answer (same "never breaks the
+                # stream" convention as the memory-summary write below) -- a failure here
+                # only means this turn's admin audit entry is missing, not that the answer/
+                # citations themselves are lost.
+                try:
+                    _record_hidden_text_citations(session, conv.user_id, answer)
+                    session.commit()
+                except Exception as exc:  # noqa: BLE001 - best effort, see comment above
+                    session.rollback()
+                    logger.warning(
+                        "chat stream: hidden-text audit event not recorded (%s)",
+                        type(exc).__name__,
+                    )
                 total = _total_tokens(_messages(session, conv.id))
             except Exception as exc:  # noqa: BLE001 - the answer exists but cannot be stored
                 logger.warning("chat stream: answer not stored (%s)", type(exc).__name__)

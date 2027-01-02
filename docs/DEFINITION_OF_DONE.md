@@ -384,7 +384,7 @@ are a human/agent checklist.
 | `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
 | `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
 | `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
-| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
+| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, `sandbox-image`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
 | `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
@@ -410,6 +410,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
 | `docker-prod-static` | - | 20 s | `docker-prod` | own throwaway projects | 900 s |
+| | | | `sandbox-image` | own throwaway image/container | 300 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -488,6 +489,18 @@ exists yet (self-reported boundary, 16-B-fix) — there is no real backend to ex
 against in-cluster. None of these ever manage the k3d cluster's own lifecycle (bring-up/
 tear-down stays the operator's explicit, separate step, for RAM reasons when a concurrent
 block's `--full` needs the same Docker Desktop budget).
+
+**CNPG replica self-heal.** A repeated failover drill can leave one CNPG replica unable to
+resync with `pg_rewind` (seen live: its postgres container keeps restarting and its logs show
+pg_rewind's own "could not find common ancestor" failure) — left alone, that failure recurs
+across every later `--k8s` run, not just the drill that caused it, since `pg_rewind` can never
+repair it on its own. Both `deploy-local.sh`'s `CNPG_HEALTHY` wait and `k8s-chaos`'s pre-drill
+wait detect that specific signature (restart count **and** the log message — never just "a
+restart happened") on a non-primary pod and re-clone it (delete its pod + PVC, forcing CNPG to
+rebuild it from the primary) **once**; anything else — no diverged replica found, the signature
+matching the current primary instead, or the re-clone itself failing — fails closed exactly as
+before. The primary is identified only from the Cluster's own `status.currentPrimary` and is
+never a heal candidate, even if it happens to be the pod with the most restarts.
 
 **Pre-push `--k8s` scoping (T16.1.8; `^scripts/k8s/`/`^backend/tests/test_k8s_` added
 DEBT-083, block `gate-nodemods`).** `.githooks/pre-push` additionally requires a
@@ -657,19 +670,26 @@ files are kept; controls: without the tombstone export the user comes back, a wr
 non-empty target restore nothing.
 
 `erasure-scale` (T11.2b.7, `rag_app.devtools.erasure_scale`): a throwaway `secrag_scale_*`
-database on the gate server; three synthetic users with **100,000 messages** each; the real
-API in a child process (pool 5 + 10 overflow); 8 workers of sessions (login, then listings
-and a read; a few stub chat calls — no GPU) while each synthetic user sends
-`DELETE /account` → **the median, over the big users, of each request's erasure work outside
-the WAL flush of its own COMMIT, < 200 ms** (the pass/fail measure; `_erasure_timing`), 202
-with the 14-day constant, token refused and key/email gone right after; **pool never
-exhausted** (peak below capacity, no checkout timeout); **no failed load request, no lock
-error**; the purger as `secrag_purger` (real login) is SIGKILLed mid-way (tombstone
-`running`), an overlapping run is skipped, the next run leaves every tombstone **`done`**
-with 0 rows; the longest purger transaction < 2 s. Two independent, documented sources of
-noise are excluded from the measure, each confirmed against a real `gate.sh --only
-erasure-scale` run: a laptop Docker-volume flush can stall any COMMIT by ~0.3-0.9 s
-regardless of erasure work (excluded by subtracting `commit_ms`; any COMMIT over
+database on the gate server; **ten** synthetic users (`--big-users`, raised from the earlier
+3) with **100,000 messages** each; the real API in a child process (pool 5 + 10 overflow); 8
+workers of sessions (login, then listings and a read; a few stub chat calls — no GPU) while
+each synthetic user sends `DELETE /account` → **the median, over the big users, of each
+request's erasure work outside the WAL flush of its own COMMIT, < 200 ms** (the primary
+pass/fail measure; `_erasure_timing`), **plus a secondary tail rule, alongside the median
+(never replacing it): at most 1 sample's erasure work outside the flush may exceed 1.5x the
+limit (300 ms)** — the median alone only reflects a regression hitting a majority of the
+sampled users; at the old `--big-users 3` default, a regression affecting a minority of
+erasures (e.g. a missing index on ~30% of requests) passed the median in roughly 4 of 5 runs,
+a gap the larger sample and this second rule close together (a p90/p95-style rule collapses to
+~max at N=3, re-introducing the max-based false-FAIL the median fix below was built to avoid —
+the two changes are coupled); also 202 with the 14-day constant, token refused and key/email
+gone right after; **pool never exhausted** (peak below capacity, no checkout timeout); **no
+failed load request, no lock error**; the purger as `secrag_purger` (real login) is SIGKILLed
+mid-way (tombstone `running`), an overlapping run is skipped, the next run leaves every
+tombstone **`done`** with 0 rows; the longest purger transaction < 2 s. Two independent,
+documented sources of noise are excluded from the measure, each confirmed against a real
+`gate.sh --only erasure-scale` run: a laptop Docker-volume flush can stall any COMMIT by
+~0.3-0.9 s regardless of erasure work (excluded by subtracting `commit_ms`; any COMMIT over
 `FLUSH_STALL_MS`, 150 ms, is flagged as a host-disk outlier and printed, never failed on),
 and one sample's own baseline cost can sit close to the limit purely from the test's own
 concurrent load (8 workers, each an argon2 login competing with the co-located Postgres for
@@ -679,8 +699,13 @@ round trip, flush included) was flaky (~2/7 runs) from either source; unit tests
 (`backend/tests/test_erasure_scale.py`, no database) cover a real erasure slowdown (still
 fails), a slow-flush-only sample set (passes, reported), a no-flush-stall noisy sample
 (passes under the median; the real numbers from the run that caught this case are in the
-test) and the edge cases (one outlier, every sample slow, empty set, a single sample, the
-no-COMMIT-observed sentinel).
+test), a deterministic ~30%-of-requests slowdown (caught by the tail rule even though the
+median alone still passes it), a uniform slowdown (fails both rules), the tail rule's own
+N=1-vs-N=2 boundary, and the edge cases (one outlier, every sample slow, empty set, a single
+sample, the no-COMMIT-observed sentinel, a flush-stall sample excluded from the tail rule
+too). Part of the "timing" step class (below): runs under plain `--full`/`--only` as before,
+but a merge train's `--full --no-timing` skips it in favour of the separately scheduled
+`--timing` lane, and `--timing-check` (required before a push to `main`) requires it there.
 
 `restart-check` (T11.2.8, `scripts/restart_check.sh`; not in `--fast`): the **real**
 `docker-compose.yml` plus `scripts/restart_check.compose.yml`, which swaps the external dev
@@ -709,13 +734,24 @@ blue/green switch's drain and rollback behaviour against a deterministic fixture
 behind TLS, checking the backend/frontend containers run non-root. Both scripts own their
 throwaway compose project/ports/secrets and tear themselves down (EXIT trap) even on failure.
 
+`sandbox-image` (`deploy/k8s/sandbox/image/smoke_test.sh`; not in `--fast`): builds the
+code-fix sandbox image and smoke-runs it with the real Deployment shape
+(`--network none`, non-root uid/gid, the two tmpfs mounts, read from
+`deploy/k8s/sandbox/deployment.yaml` itself) against 4 fixtures (SQLi, XSS, clean, malformed),
+the same script CI's own `sandbox-image` job (path-filtered to `deploy/k8s/sandbox/image/**`
+and `backend/src/rag_app/codefix/sandbox_service.py`) runs.
+
 Gate-project setup (up + roles + migrate + seed restore) has its own 300 s budget; building a
 cached venv (below) has 900 s. Measured on the development machine (2026-10-01, end of
 11a): `--fast` ≈ 1 min in the main tree (≈ 2 min from the pre-push worktree), `--full`
 ≈ 6 min (eval ≈ 2.5 min, restart-check ≈ 1 min, db-tests ≈ 40 s, erasure-scale ≈ 17 s,
 backup-drill ≈ 10 s) — well inside the 30-minute target. Re-measured 2026-10-02 (11b block B,
 after the `latency` step was added): `--full` ≈ 14 min (860 s: eval ≈ 4 min, `latency`
-≈ 7 min, the rest unchanged) — still well inside the 30-minute target.
+≈ 7 min, the rest unchanged) — still well inside the 30-minute target. Re-measured 2026-12-28
+after raising `erasure-scale`'s `--big-users` from 3 to 10 (`scripts/gate.sh --only
+erasure-scale`, shared machine, 1-min load average 0.8-3.8 across the runs): the step itself
+≈ 49-54 s (previously ≈ 17 s at `--big-users 3`), still comfortably inside its own 600 s step
+budget.
 
 **Venv matching the pins** (DA-B-4). The gate resolves the backend venv before any step: the
 main tree's `backend/.venv` when the checked tree's requirements hash equals the main tree's

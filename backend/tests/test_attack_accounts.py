@@ -39,7 +39,7 @@ def _run_dry(
 
 
 def test_create_dry_run_never_prints_the_generated_passwords(tmp_path: Path) -> None:
-    result = _run_dry("create", "http://localhost:3000/", tmp_path, "run1")
+    result = _run_dry("create", "http://localhost:13000/", tmp_path, "run1")
     assert result.returncode == 0, result.stderr
     creds_file = tmp_path / "run1" / "accounts.env"
     assert creds_file.exists()
@@ -66,7 +66,7 @@ def test_erase_dry_run_never_prints_a_password_written_by_a_prior_create(
         f"USER_PASSWORD={user_password}\nADMIN_PASSWORD={admin_password}\n", encoding="utf-8"
     )
     creds_file.chmod(0o600)
-    result = _run_dry("erase", "http://localhost:3000/", tmp_path, "run2")
+    result = _run_dry("erase", "http://localhost:13000/", tmp_path, "run2")
     assert result.returncode == 0, result.stderr
     combined_output = result.stdout + result.stderr
     assert user_password not in combined_output
