@@ -71,7 +71,7 @@ different need (resumable job OUTPUT, not a progress percentage).
 
 **Worker harness: same image, different command.** `rag_app.jobs.worker` has no FastAPI
 import (mirrors the existing `rag_app.job_features` split for the unrelated periodic-purge
-jobs) — `run_worker_loop` is a plain claim/dispatch/retry loop a future `ROLE=worker`
+jobs) — `run_worker_loop` is a plain claim/dispatch/retry loop a future `SECRAG_ROLE=worker`
 process (16b-roles-be) runs as its entire job; nothing in this block wires a command or a
 deployment target to it yet.
 
@@ -91,7 +91,7 @@ security record) — defence in depth alongside `ON DELETE CASCADE`, same shape 
   `test_jobs_worker.py` exercises the harness with throwaway test handlers (echo, always-
   fail, cancel-on-request) rather than a production workload.
 - **The worker is not wired into any deployment target.** No compose service, k8s
-  Deployment or `ROLE=worker` command runs `rag_app.jobs.worker` anywhere yet — that is
+  Deployment or `SECRAG_ROLE=worker` command runs `rag_app.jobs.worker` anywhere yet — that is
   16b-roles-k8s's/16b-roles-be's own scope (both depend on this block).
 - **`error` is plain text, not encrypted.** Only `payload` (the job's input) is Fernet-
   encrypted, per T17.2.1's own wording. A handler's `JobFailed(error=...)` message is
