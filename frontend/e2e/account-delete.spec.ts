@@ -10,11 +10,12 @@
 // 6th real registration here would retrip the same budget a previous fix already had to
 // resolve once (plan-panel.spec.ts's own history). `E2E_ERASE_TARGET_EMAIL` already exists but is
 // admin-dashboard.spec.ts's own erasure target (consumed there) and cannot be shared. This
-// spec needs its OWN seeded, --with-mfa-free account (same `e2e_seed_admin --role user`
-// shape as `E2E_ERASE_TARGET_EMAIL`, reusing `E2E_ADMIN_PASSWORD`) wired into
-// `scripts/gate.sh`'s `step_e2e` seed list/exported env before this test can run for real --
-// until then it SKIPS (X13: a test that correctly skips on a missing prerequisite, never a
-// silent extra real registration).
+// spec gets its OWN seeded, --with-mfa-free account (same `e2e_seed_admin --role user`
+// shape as `E2E_ERASE_TARGET_EMAIL`, reusing `E2E_ADMIN_PASSWORD`), wired into
+// `scripts/gate.sh`'s `step_e2e` seed list/exported env and its explicit Playwright spec
+// list -- `test.skip` below stays as a defensive guard for anyone running this file outside
+// that step (X13: a test that correctly skips on a missing prerequisite, never a silent
+// extra real registration).
 import { expect, test } from "@playwright/test";
 
 import { enrolAndStepUpMfa, loginAndReachChat } from "./helpers.ts";
@@ -45,6 +46,18 @@ test("wrong password or code shows an error without signing out; right proofs er
   await expect(page.getByText("Password or code is wrong.")).toBeVisible();
   // Never left the page (no 401/redirect) and the dialog is still open, not collapsed back to
   // the plain "Delete my data" button.
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByRole("button", { name: "Delete my data" })).toHaveCount(0);
+
+  // The OTHER half of the same check: the right password with a wrong code is rejected the
+  // same generic way (never reveals which of the two proofs was wrong), still without
+  // signing out or collapsing the dialog.
+  await page.getByLabel("Current password:").fill(ERASURE_PASSWORD as string);
+  await waitForFreshTotpStep();
+  await page.getByLabel(/6-digit code or a recovery code/).fill("000000");
+  await page.getByRole("button", { name: "Confirm deletion" }).click();
+
+  await expect(page.getByText("Password or code is wrong.")).toBeVisible();
   await expect(page).toHaveURL(/\/account$/);
   await expect(page.getByRole("button", { name: "Delete my data" })).toHaveCount(0);
 
