@@ -959,18 +959,24 @@ def test_delete_account_409s_when_the_caller_is_the_only_remaining_admin(
     the last admin erase themselves with no recovery path left (only the offline
     ``rag_app.admin`` CLI). Same 409, same wording as
     ``rag_app.api.admin.admin_erase_user``'s own DEC-033 guard -- this fails on the old
-    code (no guard existed in ``delete_account`` at all)."""
+    code (no guard existed in ``delete_account`` at all). Sends a valid re-auth body (M1's
+    own password+code requirement, merged in after M2 was first written) -- the guard must
+    still fire even when re-authentication itself succeeds."""
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     _retire_every_live_admin(db_engine)  # only THIS admin stays live
     admin_id = _make_admin(db_engine)
     auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
     client = TestClient(create_app())
 
-    response = client.delete("/account", headers=auth)
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
     assert response.status_code == 409, response.text
     assert "only remaining admin" in response.json()["detail"]
 
@@ -988,18 +994,22 @@ def test_delete_account_allows_an_admin_to_self_erase_while_another_admin_remain
 ) -> None:
     """The guard only ever counts how many LIVE admin rows are left (DEC-033's own rule,
     shared via ``rag_app.switches.store.guard_last_live_admin``) -- self-erase stays allowed
-    whenever at least one OTHER admin remains."""
+    whenever at least one OTHER admin remains. Sends a valid re-auth body (M1)."""
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     _other_admin = _make_admin(db_engine)  # keeps at least one admin alive after this erase
     admin_id = _make_admin(db_engine)
     auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
     client = TestClient(create_app())
 
-    response = client.delete("/account", headers=auth)
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
     assert response.status_code == 202, response.text
 
     with db_engine.connect() as conn:
@@ -1015,20 +1025,24 @@ def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(
 ) -> None:
     """DA-sec-last-admin-3: the guard's ``FOR UPDATE`` runs inside the same DEC-035
     503 + Retry-After handling as ``request_erasure`` (it used to sit before that ``try`` --
-    a lock timeout there was a 500 on the old code)."""
+    a lock timeout there was a 500 on the old code). Sends a valid re-auth body (M1)."""
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     bystander_admin = _make_admin(db_engine)
     admin_id = _make_admin(db_engine)
     auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
     client = TestClient(create_app(), raise_server_exceptions=False)
     with db_engine.connect() as holder:
         holder.begin()
         holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_admin})
-        busy = client.delete("/account", headers=auth)
+        busy = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
         holder.rollback()
     assert busy.status_code == 503, busy.text
     assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
