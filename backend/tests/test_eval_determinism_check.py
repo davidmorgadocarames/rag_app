@@ -20,10 +20,18 @@ a fake, fully-controlled ``retrieve``/``answer_from_chunks``.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from rag_app.eval.dataset import GoldenItem, PreparedReply
-from rag_app.eval.determinism_check import check_item_determinism, run_determinism_check
+from rag_app.eval.determinism_check import (
+    check_item_determinism,
+    load_unstable_item_ids,
+    majority_vote,
+    run_determinism_check,
+)
 from rag_app.generation import Answer, Citation
 from rag_app.retrieval import RetrievedChunk
 
@@ -61,6 +69,7 @@ def _patch_stable(monkeypatch: pytest.MonkeyPatch, chunks: list, answer_text: st
         "rag_app.generation.answer_from_chunks",
         lambda *_a, **_kw: Answer(text=answer_text, abstained=False, grounded=True),
     )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
 
 
 def test_check_item_determinism_stable_when_every_run_agrees(
@@ -90,6 +99,7 @@ def test_check_item_determinism_differs_on_a_near_miss_single_position_swap(
         "rag_app.generation.answer_from_chunks",
         lambda *_a, **_kw: Answer(text="same answer [1].", abstained=False, grounded=True),
     )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
     result = check_item_determinism(None, _item(), _FakeChat())
     assert result.status == "differs"
     assert result.ranking_stable is False
@@ -107,6 +117,7 @@ def test_check_item_determinism_differs_when_the_answer_text_itself_differs(
         "rag_app.generation.answer_from_chunks",
         lambda *_a, **_kw: Answer(text=next(answers), abstained=False, grounded=True),
     )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
     result = check_item_determinism(None, _item(), _FakeChat())
     assert result.status == "differs"
     assert result.ranking_stable is True
@@ -139,6 +150,7 @@ def test_check_item_determinism_reports_citation_set_stable_despite_bracket_orde
     monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
     monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: list(chunks))
     monkeypatch.setattr("rag_app.generation.answer_from_chunks", fake_answer)
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
 
     result = check_item_determinism(None, _item(), _FakeChat())
     assert result.status == "differs"  # the raw text really did differ
@@ -190,6 +202,7 @@ def test_run_determinism_check_sets_the_gating_flag_when_an_item_differs(
         "rag_app.generation.answer_from_chunks",
         lambda *_a, **_kw: Answer(text=next(answers), abstained=False, grounded=True),
     )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
     report = run_determinism_check(None, [_item("flaky-item")], _FakeChat())
     assert report["differs"] == ["flaky-item"]
     assert report["stable"] == []
@@ -223,8 +236,163 @@ def test_run_determinism_check_one_erroring_item_never_blocks_the_others(
         "rag_app.generation.answer_from_chunks",
         lambda *_a, **_kw: Answer(text="stable [1].", abstained=False, grounded=True),
     )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
     report = run_determinism_check(
         None, [_item("errors-first"), _item("stable-second")], _FakeChat()
     )
     assert report["errored"] == ["errors-first"]
     assert "stable-second" in report["stable"] or "stable-second" in report["differs"]
+
+
+def test_judge_verdict_stable_supports_wording_only_when_judge_agrees_despite_differing_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text differs across runs, but the judge (which "ignores wording") gives the SAME
+    correctness verdict every time -- the measurable criterion that supports "wording-only",
+    persisted as `judge_verdict_stable=True` plus a sample pair of the two distinct texts."""
+    answers = iter(
+        [
+            "Use parameterized queries [1].",
+            "Use prepared statements [1].",
+            "Use parameterized queries [1].",
+        ]
+    )
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("a::0")])
+    monkeypatch.setattr(
+        "rag_app.generation.answer_from_chunks",
+        lambda *_a, **_kw: Answer(text=next(answers), abstained=False, grounded=True),
+    )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
+
+    result = check_item_determinism(None, _item(), _FakeChat())
+
+    assert result.status == "differs"
+    assert result.judge_verdict_stable is True
+    assert result.sample_answers is not None
+    assert set(result.sample_answers) == {
+        "Use parameterized queries [1].",
+        "Use prepared statements [1].",
+    }
+
+
+def test_judge_verdict_stable_disproves_wording_only_when_the_judge_disagrees(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text differs AND the judge's own verdict differs across runs -- `judge_verdict_stable`
+    is `False`, disproving "wording-only" with the same measurable criterion."""
+    answers = iter(["answer one [1].", "answer two [1].", "answer three [1]."])
+    verdicts = iter([True, False, True])
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("a::0")])
+    monkeypatch.setattr(
+        "rag_app.generation.answer_from_chunks",
+        lambda *_a, **_kw: Answer(text=next(answers), abstained=False, grounded=True),
+    )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: next(verdicts))
+
+    result = check_item_determinism(None, _item(), _FakeChat())
+
+    assert result.status == "differs"
+    assert result.judge_verdict_stable is False
+
+
+def test_judge_verdict_stable_is_none_when_every_run_abstained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No judge call ever happens if every run abstained (nothing to grade) -- reported as
+    `None` ("unverified"), never folded into either "wording-only" or "substantive"."""
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("a::0")])
+    monkeypatch.setattr(
+        "rag_app.generation.answer_from_chunks",
+        lambda *_a, **_kw: Answer(text="I don't know.", abstained=True, grounded=True),
+    )
+    monkeypatch.setattr(
+        "rag_app.eval.judge.judge_correctness",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("judge must not be called")),
+    )
+
+    result = check_item_determinism(None, _item(), _FakeChat())
+
+    assert result.judge_verdict_stable is None
+
+
+def test_run_determinism_check_sorts_differing_items_into_wording_only_and_substantive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two differing items in the same run: one the judge rates identically (wording-only),
+    the other where the judge itself disagrees (substantive) -- the report's own aggregate
+    lists sort them correctly, never folding one into the other."""
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("a::0")])
+
+    wording_texts = iter(["a-text-1", "a-text-2", "a-text-1"])
+    substantive_texts = iter(["b-text-1", "b-text-2", "b-text-3"])
+    wording_verdicts = iter([True, True, True])
+    substantive_verdicts = iter([True, False, True])
+
+    def fake_answer(_chat: object, question: str, *_a: object, **_kw: object) -> Answer:
+        texts = wording_texts if question == "wording-only question" else substantive_texts
+        return Answer(text=next(texts), abstained=False, grounded=True)
+
+    def fake_judge(_chat: object, question: str, *_a: object, **_kw: object) -> bool:
+        verdicts = wording_verdicts if question == "wording-only question" else substantive_verdicts
+        return next(verdicts)
+
+    monkeypatch.setattr("rag_app.generation.answer_from_chunks", fake_answer)
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", fake_judge)
+
+    wording_item = _item("wording-only-item")
+    wording_item = GoldenItem(**{**wording_item.__dict__, "question": "wording-only question"})
+    substantive_item = _item("substantive-item")
+    substantive_item = GoldenItem(
+        **{**substantive_item.__dict__, "question": "substantive question"}
+    )
+
+    report = run_determinism_check(None, [wording_item, substantive_item], _FakeChat())
+
+    assert report["wording_only_items"] == ["wording-only-item"]
+    assert report["substantive_items"] == ["substantive-item"]
+
+
+def test_majority_vote_true_when_more_than_half_agree() -> None:
+    assert majority_vote([True, True, False]) is True
+
+
+def test_majority_vote_false_when_more_than_half_disagree() -> None:
+    assert majority_vote([False, False, True]) is False
+
+
+def test_majority_vote_a_tie_resolves_to_false() -> None:
+    """Conservative tie-break: an even split can never be called "correct"."""
+    assert majority_vote([True, False]) is False
+    assert majority_vote([True, True, False, False]) is False
+
+
+def test_majority_vote_single_verdict_degenerates_to_that_verdict() -> None:
+    assert majority_vote([True]) is True
+    assert majority_vote([False]) is False
+
+
+def test_majority_vote_rejects_an_empty_list() -> None:
+    with pytest.raises(ValueError):
+        majority_vote([])
+
+
+def test_load_unstable_item_ids_reads_the_differs_list(tmp_path: Path) -> None:
+    report = tmp_path / "determinism_check.json"
+    report.write_text(json.dumps({"differs": ["a", "b"]}), encoding="utf-8")
+    assert load_unstable_item_ids(report) == frozenset({"a", "b"})
+
+
+def test_load_unstable_item_ids_missing_report_returns_empty_set(tmp_path: Path) -> None:
+    """Fail-safe: a real exam run must never crash over a missing diagnostic artefact --
+    it just repeats nothing."""
+    assert load_unstable_item_ids(tmp_path / "does-not-exist.json") == frozenset()
+
+
+def test_load_unstable_item_ids_corrupt_report_returns_empty_set(tmp_path: Path) -> None:
+    report = tmp_path / "determinism_check.json"
+    report.write_text("not json", encoding="utf-8")
+    assert load_unstable_item_ids(report) == frozenset()

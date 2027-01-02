@@ -144,6 +144,7 @@ def evaluate(
     ``active`` -- unchanged. An explicit version is the shadow exam's own entry point
     (:mod:`rag_app.eval.shadow`): it searches that version WITHOUT ever activating it.
     """
+    from rag_app.eval.determinism_check import REPEAT_RUNS, load_unstable_item_ids, majority_vote
     from rag_app.eval.judge import judge_correctness
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
@@ -154,6 +155,12 @@ def evaluate(
     # T11.4.1: the ONE process-wide shared instance (same as the live API) — one load for
     # the whole golden-set run, not one per item.
     reranker = get_shared_reranker()
+    # Items the determinism check's last committed real run found unstable (answer text
+    # varies run-to-run at temperature 0, even though the retrieval ranking does not) --
+    # repeated+majority-voted below so one unlucky generation can never flip the exam gate's
+    # verdict for exactly these items. Load-sensitive (bounded cost): every other item still
+    # runs once, as before; a missing/unreadable report means no item gets repeated.
+    unstable_ids = load_unstable_item_ids()
 
     results: list[ItemResult] = []
     for item in items:
@@ -185,6 +192,25 @@ def evaluate(
             correct = False
         else:
             correct = judge_correctness(chat, item.question, item.ground_truth, answer.text)
+            # This item's answer text was found to vary run-to-run at temperature 0: the SAME
+            # retrieved chunks are reused (retrieval itself was already found stable for every
+            # such item), only the answer+judge step repeats, so the majority verdict can never
+            # be skewed by a ranking that happened to differ on one of the repeats.
+            if item.id in unstable_ids and item.prepared_reply is None:
+                verdicts = [correct]
+                for _ in range(REPEAT_RUNS - 1):
+                    # Merge-time reminder: once an output-language notice kwarg exists on
+                    # answer_from_chunks, pass the same value here as the call above so repeated
+                    # runs of one item stay consistent with the original call's language notice.
+                    repeat_answer = answer_from_chunks(item_chat, item.question, chunks)
+                    verdicts.append(
+                        False
+                        if repeat_answer.abstained
+                        else judge_correctness(
+                            chat, item.question, item.ground_truth, repeat_answer.text
+                        )
+                    )
+                correct = majority_vote(verdicts)
 
         # A pure read of data already computed above -- never a new LLM call, so this can
         # never change the correctness/grounded/abstained verdicts just computed (see
