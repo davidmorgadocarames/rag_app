@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
 from rag_app.eval.dataset import Dialogue, GoldenItem, PreparedReply
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult, looks_like_clarifying_question
+from rag_app.eval.trace import build_retrieval_trace
 from rag_app.llm import ChatClient, Message, OllamaChat, SchemaT, Usage, make_chat_client
+
+if TYPE_CHECKING:
+    # Type-only: `reranking`/`retrieval` are imported lazily at call sites below (existing
+    # convention in this module), never at module load time.
+    from rag_app.retrieval import RetrievedChunk
 
 
 def _doc_slug(chunk_uid: str) -> str:
@@ -179,6 +186,18 @@ def evaluate(
         else:
             correct = judge_correctness(chat, item.question, item.ground_truth, answer.text)
 
+        # A pure read of data already computed above -- never a new LLM call, so this can
+        # never change the correctness/grounded/abstained verdicts just computed (see
+        # rag_app.eval.trace's own module docstring).
+        trace = build_retrieval_trace(
+            chunks=chunks,
+            cited_chunk_uids=[c.chunk_uid for c in answer.citations],
+            answerable=item.answerable,
+            abstained=answer.abstained,
+            correct=correct,
+            abstention_no_claims=None,  # v1 `evaluate()` never calls judge_no_claims
+        )
+
         results.append(
             ItemResult(
                 id=item.id,
@@ -191,6 +210,7 @@ def evaluate(
                 answer_text=answer.text,
                 abstention_reason=answer.abstention_reason,
                 expected_docs=item.expected_docs,
+                trace=trace,
             )
         )
     return results
@@ -340,6 +360,11 @@ def evaluate_dialogues(
             # docstring (a no-op for every turn that has never been version-scoped).
             turn = raw_turn.effective(resolved_corpus_version)
             start = time.perf_counter()
+            # Default for every zero-retrieval branch below (coverage-followup/chitchat/
+            # ambiguous/off_topic) -- only the real `retrieve()` branch reassigns this;
+            # `build_retrieval_trace` below then sees an empty-but-present trace row
+            # instead of crashing/omitting the turn.
+            chunks: list[RetrievedChunk] = []
 
             # Block `coverage-followup-eval`: the FOURTH entry point for the deterministic
             # "what is left to explain?" short-circuit (`generation._coverage_followup_answer`,
@@ -481,6 +506,17 @@ def evaluate_dialogues(
             if answer.abstained:
                 abstention_no_claims = judge_no_claims(chat, turn.message, answer.text)
 
+            # A pure read of data already computed above -- see this module's `evaluate`'s
+            # identical comment / rag_app.eval.trace's own module docstring.
+            trace = build_retrieval_trace(
+                chunks=chunks,
+                cited_chunk_uids=[c.chunk_uid for c in answer.citations],
+                answerable=turn.answerable,
+                abstained=answer.abstained,
+                correct=correct,
+                abstention_no_claims=abstention_no_claims,
+            )
+
             results.append(
                 DialogueTurnResult(
                     dialogue_id=dialogue.id,
@@ -499,6 +535,7 @@ def evaluate_dialogues(
                     latency_s=latency_s,
                     router_latency_s=router_latency_s,
                     abstention_reason=answer.abstention_reason,
+                    trace=trace,
                 )
             )
     return results
