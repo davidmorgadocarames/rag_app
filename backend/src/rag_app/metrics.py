@@ -558,6 +558,56 @@ def observe_empty_answer(outcome: str) -> None:
     EMPTY_ANSWER_TOTAL.labels(outcome=outcome).inc()
 
 
+# --- layer-3 soft-signal detector for planted instructions in untrusted text -------------
+
+# TELEMETRY tier: every matched signal CATEGORY on any scored text (chunk/tool-result/pasted
+# code), regardless of whether the overall verdict reached the high-confidence incident bar
+# -- benign down-ranks, soft-signal counts. Never the matched/scored text itself, count
+# only, same discipline as every other counter here.
+INJECTION_SIGNAL_TOTAL = Counter(
+    "secrag_injection_signal_total",
+    "Signal categories matched by rag_app.injection_detector.score, labelled by category"
+    " name only -- includes single-signal (telemetry-only) hits, never the scored text.",
+    ["category"],
+    registry=REGISTRY,
+)
+
+# INCIDENT tier: a verdict reached `high_confidence` (>= 2 independent categories) -- the
+# down-ranked/quarantined case that also gets a permanent `audit.EVENT_INJECTION_DETECTED`
+# row. Labelled by the calling SURFACE (chunk/tool_result/code_snippet) so the admin
+# dashboard's telemetry box can report a per-surface breakdown without a second mechanism.
+INJECTION_INCIDENT_TOTAL = Counter(
+    "secrag_injection_incident_total",
+    "High-confidence (>= 2 independent categories) planted-instruction detector hits,"
+    " labelled by surface (chunk/tool_result/code_snippet) -- never the scored text.",
+    ["surface"],
+    registry=REGISTRY,
+)
+
+
+def observe_injection_signal(categories: tuple[str, ...]) -> None:
+    for category in categories:
+        INJECTION_SIGNAL_TOTAL.labels(category=category).inc()
+
+
+def injection_signal_count() -> int:
+    """The current cumulative total (since process start, this worker only -- ``REGISTRY``
+    is an in-process ``CollectorRegistry``, never multiprocess-aggregated) across every
+    category label of :data:`INJECTION_SIGNAL_TOTAL`. Read by the admin dashboard's
+    telemetry box -- a soft, approximate count, never a precise/audited one (the permanent,
+    exact record is the audit log's incident rows, a different tier)."""
+    total = 0.0
+    for metric in INJECTION_SIGNAL_TOTAL.collect():
+        for sample in metric.samples:
+            if sample.name.endswith("_total"):
+                total += sample.value
+    return int(total)
+
+
+def observe_injection_incident(surface: str) -> None:
+    INJECTION_INCIDENT_TOTAL.labels(surface=surface).inc()
+
+
 def observe_corpus_manifest_violation(reason: str) -> None:
     CORPUS_MANIFEST_VIOLATION_TOTAL.labels(reason=reason).inc()
 
@@ -655,7 +705,24 @@ STEP_SECONDS = Histogram(
 # automatically, the moment a new ``Counter``/``Gauge``/``Histogram`` module-level object
 # declares a label name that was never reviewed, without anyone having to add a new test.
 SAFE_METRIC_LABELS: frozenset[str] = frozenset(
-    {"stage", "step", "result", "kind", "route_group", "reason", "intent", "outcome", "pattern"}
+    {
+        "stage",
+        "step",
+        "result",
+        "kind",
+        "route_group",
+        "reason",
+        "intent",
+        "outcome",
+        "pattern",
+        # "category": INJECTION_SIGNAL_TOTAL's fixed category vocabulary (classify_jailbreak/
+        # imperative_override_en/imperative_override_es/forged_system_role_label/
+        # false_authority_claim/exfiltration_request), never free text. "surface":
+        # INJECTION_INCIDENT_TOTAL's fixed caller vocabulary (chunk/tool_result/code_snippet),
+        # never free text either.
+        "category",
+        "surface",
+    }
 )
 
 

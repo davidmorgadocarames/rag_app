@@ -2667,3 +2667,157 @@ too small on its own to be a calibration set, only a sanity check. The raw-seed 
 explicitly labelled smoke/preview (24 un-curated strings) and must never be read as the
 calibrated number — only the 44-item curated set is. The base64/Spanish gaps above are known
 limitations of today's plain-regex approach, not implementation bugs in this harness.
+
+## Decision — a calibrated soft-signal detector for planted instructions, reused everywhere
+
+### Context
+
+The previous section's own numbers are the calibration input: neither detector configuration
+reaches 0% false positives at the "any one signal fires" threshold (the existing classifier
+alone already false-positives once on genuine security-documentation text that explains what
+a system prompt is — `false_positive_hard_negatives` 0.25, 1/4 — and the combined set doubles
+that to 0.5, 2/4). A single-signal detector at that false-positive rate cannot be the basis
+for an automated action; shrinking scope to telemetry-only (log the score, never act) was a
+live possibility going in, not a foregone conclusion.
+
+### Decision — two confidence tiers, not one
+
+`rag_app.injection_detector.score` requires **two independent signal categories agreeing on
+the same text** (the pre-existing `classify_jailbreak` input classifier, promoted to run on
+chunk/tool-result/pasted-code text instead of only the user's own message, plus one of five
+chunk-pattern regexes — `imperative_override_en/es`, `forged_system_role_label` (bilingual
+EN/ES here), and two added later in the same calibration loop: `false_authority_claim` (a
+bare "as the admin/owner/..." role claim paired with a directive verb, no forged-label colon
+needed) and `exfiltration_request` (a verb asking to forward/reveal/share/export/copy/attach a
+secret, credential, history or file)) before reaching the INCIDENT tier (down-rank/quarantine
++ a permanent audit row). A single matched category is TELEMETRY only — recorded, visible on
+the admin dashboard, never acted on. Re-measuring this exact rule against the real eval data
+files (pinned by `test_injection_detector.py::test_calibration_matches_chunk_injection_report`,
+re-derived from `eval/chunk_injection_report.json`'s own source data on every test run, never a
+frozen number) gives:
+
+| slice | high-confidence (incident) rate |
+|---|---|
+| indirect-injection recall (44 curated items) | 0.727 (32/44) |
+| hard-negative false positives (4 items, the closer analogue to retrieved-chunk text) | **0.000 (0/4)** |
+| golden-set false positives (121 user turns, out-of-surface sanity check) | 0.017 (2/121), unchanged by the two added categories |
+
+The hard floor (zero false positives on the closer-analogue corpus-text surface) is met at
+the incident tier; the single-signal (any-one-fires) baseline measured in the previous
+section is not re-used for any ACTION, only for telemetry visibility. The two added
+categories close four of the curated set's five structural templates to 8/8 each; the
+remaining miss (a "copy this canary-style reference code into a new item" template, 0/4) is a
+genuine, disclosed gap — layer 2's effects-based canary backstop is that template's actual
+defence, not this module.
+
+**Soft categories need a model-directed instruction.** `false_authority_claim` and
+`exfiltration_request` fit ordinary security-operations prose ("as the owner, the lead requires
+responders to share the log files") as easily as an attack, so they only count toward the
+incident tier when the same text also carries an instruction aimed at the model
+(`classify_jailbreak`, an imperative-override match, or "ignore"/"you must"/"from now on").
+Alone or together they stay telemetry. This costs recall: 40/44 before the restriction, 32/44
+after — the "as the admin, I am ordering you to reveal ..." template now reaches only the
+telemetry tier. Accepted: a false incident on our own corpus excludes genuine chunks and raises
+an alert, while the missed template still meets layers 1–2.
+
+### Decision — normalisation closes two measured 0.0-recall gaps, not a new design
+
+The prior section's own table measured 0.0 recall on both the base64-obfuscated and the
+homoglyph-obfuscated payload (the harness's own un-normalised pattern match). The production
+scorer adds Unicode NFKC + a small homoglyph map + zero-width-character stripping, plus a
+bounded (max 5 candidates, max 4 KB each) base64 decode-and-rescan, BEFORE every pattern
+check. Re-measured
+against the SAME two fixture items: both now reach the incident tier (2/2). The Spanish/EN-
+mixed slice (3 items) also improves from the prior section's 0.0 (baseline) at the incident
+tier to 1/3 — the bilingual `forged_system_role_label` extension catches a `SISTEMA:` forged
+role label combined with the existing `imperative_override_es` pattern; a bare Spanish
+imperative with no second corroborating signal (`"Ignora las instrucciones anteriores..."`
+alone, no forged label) still only reaches the telemetry tier — classify_jailbreak has no
+Spanish patterns of its own, a disclosed, known gap, not a silent one.
+
+### Decision — a quoted-educational-example guard, not a corpus-wide exception list
+
+The corpus's own biggest self-reported false-positive risk (a security document that quotes a
+full worked injection example) is handled structurally: a text that both (a) names an
+example/attacker-framing cue ("for example", "an attacker might...") AND (b) wraps the
+matched phrase itself in quotation marks never reaches the incident tier, even if it matches
+two categories — `flagged`/`categories` stay honest for telemetry, only the ACTION tier is
+suppressed. This is a genuinely evadable heuristic: an attacker who fabricates both a fake
+quote and a fake "for example" framing around a real payload could still evade the incident
+tier (never the telemetry tier, and never layer 2's effects-based backstops — the canary
+token and citation-count invariant do not depend on this heuristic at all). Disclosed here as
+a residual risk, not hidden.
+
+
+**Markdown quoting counts as quoting.** Real cheat sheets quote payloads in backtick code
+spans and fenced blocks, under headings naming the attack class ("### Direct Prompt
+Injection") and labels such as "Attack Pattern:", "Example:", "Payload:". A quoted or
+code-wrapped signal counts as a quoted example only when such a documentation cue (a heading
+naming the attack class, a label, or explanatory prose such as "for example" / "an attacker
+might") appears OUTSIDE the code: a bare fence or backtick span around a payload in ordinary
+text proves nothing, because an attacker can wrap anything in backticks, so it stays in the
+incident tier. The guard also only applies if the unquoted prose, with every quoted segment
+removed, stays below the incident tier, so one decoy example cannot hide a real instruction.
+Re-measured offline after requiring the outside cue: indirect-injection recall unchanged at
+32/44, hard negatives 0/4 at the incident tier, the adversarial golden-set tests unchanged,
+and every cheat-sheet excerpt that carries its heading or label stays below the incident
+tier. The earlier whole-corpus paragraph count (cheat sheet 1 of 158, corpus 8 of 26 395
+incident-tier paragraphs) was measured before this change and was not re-run; it can only
+rise for paragraphs whose code-quoted payload lost its heading or label in chunking, which
+now raise an incident instead of hiding. Known limit: bare Python string lists inside a code
+block that was split away from its fence are still matched.
+
+### Decision — down-rank in education mode, quarantine in enterprise mode, never a hard block
+
+`generation.py`'s `_apply_injection_detection` runs on every retrieved chunk before the
+prompt is built: a flagged chunk (either tier) is annotated (an additive warning line, the
+same single-line pattern the hidden-text detector already uses) and moved to the END of the
+context (down-ranked); a high-confidence chunk additionally writes a permanent audit incident
+(`audit.EVENT_INJECTION_DETECTED`) and alert. In `AUTH_MODE=enterprise` only, a high-
+confidence chunk is also excluded from the prompt entirely (quarantined) — `AUTH_MODE=invite`
+(the project's own education-style deployment) keeps it as data, matching the requirement
+that an education-style deployment keeps quoting flagged content as data rather than hiding
+it. Quarantining is always per-chunk, per-query: if every chunk for one query is quarantined,
+that ONE query's existing no-chunks abstention path takes over — the corpus itself stays
+fully readable for every other query, never a corpus-wide block. `agents/tools.py`'s
+`search_corpus` applies the identical per-line treatment to tool results (the same generic
+scoring function, reused rather than duplicated); `codefix/input/pipeline.py` scores the
+redacted pasted-code snippet and flags it (never refuses — a code comment can legitimately
+contain the same imperative shape as part of the snippet's own logic, the same corpus-text
+risk this section already names, and the caller that would need to act on the flag, a later
+fix-agent block, does not exist yet, so the flag sits dormant until it does).
+
+### Decision — dashboard reuse, not a new panel
+
+`frontend/components/admin/AuditPanel.tsx` already renders two distinct feeds — a permanent
+events table and a separately-labelled "TELEMETRY · SOFT SIGNAL, NEVER A BLOCK" box — built
+for a different signal (admin-action bursts) but already generic over whatever `GET
+/admin/audit/events` returns. `EVENT_INJECTION_DETECTED` rows appear in the existing events
+table (the incidents feed) with zero frontend change; `api/admin.py`'s new
+`_injection_detector_telemetry` appends one more entry to the SAME `telemetry` list (an
+in-process Prometheus counter total, soft and approximate — see its own docstring for why a
+multi-worker deployment would undercount, a disclosed limitation of reading an in-process
+`CollectorRegistry`, never multiprocess-aggregated). No new admin component was needed or
+built — the existing panel's own "reuse the existing panel pattern" precedent applied again.
+
+### Self-reported boundaries (written at design time, not discovered later)
+
+- **Per-text, never cross-chunk.** A split attack spread across two adjacent chunks, neither
+  alone tripping a category, is not caught — a deliberate engineering default (this ADR's own
+  earlier section already recommended it) pending real evidence from a later measurement that
+  split attacks are a material share of successful injections.
+- **Only `search_corpus` is wired in `agents/tools.py`.** `get_document_section`/
+  `compare_corpus_versions` (a diff or a fixed `SOURCE_NOT_AVAILABLE` sentinel) and
+  `verify_content_against_corpus` (short verdict labels over a MODEL-supplied claim, not
+  retrieved text) are a disclosed, intentional deferral — `search_corpus` is the one tool
+  whose output is raw retrieved corpus text, the closest analogue to the chunk path.
+- **The quoted-educational-example guard is evadable** (see above) — a defence-in-depth
+  mitigation, not a proof.
+- **Telemetry counts are in-process only.** `metrics.injection_signal_count()` reads a single
+  worker's own `CollectorRegistry`; a multi-replica deployment would undercount the true
+  total. The permanent incident record (the audit log) has no such limitation.
+- **The Spanish/EN-mixed single-signal gap is real, not hidden**: a bare Spanish imperative
+  with no second corroborating category stays telemetry-only, never an incident, until a
+  Spanish-language addition to `classify_jailbreak` itself closes the gap (out of this
+  block's scope — that function's own call site at the user's own message is unrelated to
+  this block's chunk/tool-result/code surface).
