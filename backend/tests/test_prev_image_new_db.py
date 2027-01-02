@@ -333,38 +333,34 @@ def test_add_commit_for_finds_a_migration_renamed_inside_a_two_parent_merge(tmp_
 
 
 def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> None:
-    """Not a vacuous check: the old model genuinely does not know about the columns/tables
-    the two newest MODEL-CHANGING migrations add, so the INSERT/SELECT test below is a real
+    """Not a vacuous check: the old model genuinely does not know about the tables/columns
+    the two newest model-touching migrations add, so the INSERT/SELECT test below is a real
     proof, not a no-op that would pass regardless of what those migrations did.
 
-    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
-    17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
-    block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER 0020/0021's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0020
-    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
-    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
-    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
-    every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0018/0020
-    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
-    of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`).
-
-    Slides forward once more: a later migration adds a boolean flag to the existing
-    ``Chunk`` class (same commit also edits ``db/models.py``), becoming the new newest
-    model-touching migration. The actual second-newest model-touching migration turns out to
-    be 0024 (adds ``Department``/``UserDepartment``/``DepartmentGrantPending``), NOT 0021 --
-    0024 also edited ``db/models.py`` in its own add-commit and sorts after 0021 by file name,
-    so it is found first by the newest-first walk. The "previous image" now predates
-    ``Department`` but keeps every earlier addition (``RequestLog``, ``DataExport``,
-    ``Switch``), same "slides forward" pattern as every earlier note above."""
+    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha`: some
+    migrations are "ormless" (raw SQL only, no `db.models` class), so the plain
+    FILE-position window would silently anchor AFTER a later migration's real class
+    additions instead of before them. The two newest model-touching migrations today both
+    touch `db/models.py` only to add a COLUMN to an EXISTING class -- one adds a boolean flag
+    to ``Chunk``, the other (the newest) adds a session-binding column to ``DataExport`` --
+    neither adds a brand-new top-level class the way earlier entries in this window's history
+    did, so the non-vacuousness proof below checks the two actually-changed classes at the
+    column level instead of checking a whole class for absence. The "previous image" predates
+    both, so it still has every class ever added earlier (``Switch``, ``DataExport``,
+    ``RequestLog``, ``Department``, ``UserDepartment``, ``DepartmentGrantPending``) -- only
+    the two newest columns are genuinely missing. Whoever adds the next migration that
+    touches `db/models.py` needs to re-derive which two are now newest and update these
+    assertions to match, the same way this one did."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
     assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    assert not hasattr(old, "Department")
+    assert hasattr(old, "Department")
+    assert hasattr(old, "UserDepartment")
+    assert hasattr(old, "DepartmentGrantPending")
+    assert not hasattr(old.Chunk, "hidden_text")
+    assert not hasattr(old.DataExport, "session_hash")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

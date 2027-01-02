@@ -301,13 +301,14 @@ test("DEBT-073 guard, negative control: an unlisted path is refused (proves the 
 const DATA_EXPORT_ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   requestDataExport: () => dataExportApi.requestDataExport(),
   dataExportStatus: () => dataExportApi.dataExportStatus(),
+  // A real POST now (export id + a fresh one-time code
+  // in the body, never a URL query parameter) -- not `request()`-based, but it still calls
+  // the SAME global `fetch`, so captureRoute() below sees it exactly like the other two.
+  downloadDataExport: () =>
+    dataExportApi.downloadDataExport("00000000-0000-0000-0000-000000000000", "123456"),
 };
 
-const DATA_EXPORT_NON_ROUTE_EXPORTS = new Set([
-  // Builds a URL string for the browser's own navigation (a real file download) -- never
-  // calls fetch itself; checked separately below instead of through captureRoute().
-  "dataExportDownloadUrl",
-]);
+const DATA_EXPORT_NON_ROUTE_EXPORTS = new Set<string>();
 
 test("DA-dsar-export-1 guard, part 1: every callable dataExport.ts export is accounted for (fail-closed)", () => {
   const callable = Object.keys(dataExportApi).filter(
@@ -343,24 +344,10 @@ test(
         `${name}()'s route must stay refused in the normal (non-preview) shape while dormant`,
       );
     }
-    assert.ok(seen.length === 2, "DATA_EXPORT_ROUTE_CALLS looks suspiciously small/large");
+    assert.ok(seen.length === 3, "DATA_EXPORT_ROUTE_CALLS looks suspiciously small/large");
     assert.ok(seen.includes("POST /account/export"));
     assert.ok(seen.includes("GET /account/export/status"));
-  },
-);
-
-test(
-  "DA-dsar-export-1 guard, part 3: dataExportDownloadUrl's own path is on the DATA_EXPORT_ROUTES " +
-    "allow-list (previewAll=true), and stays refused while dormant (previewAll=false)",
-  () => {
-    const url = dataExportApi.dataExportDownloadUrl("a-token");
-    const path = stripApiPrefix(url.split("?")[0]);
-    assert.ok(
-      isAllowedUpstreamPath("GET", path, true),
-      `dataExportDownloadUrl()'s path "${path}" is NOT on bffRoutesFeatures.ts's ` +
-        "DATA_EXPORT_ROUTES allow-list (previewAll=true)",
-    );
-    assert.equal(isAllowedUpstreamPath("GET", path, false), false);
+    assert.ok(seen.includes("POST /account/export/download"));
   },
 );
 
