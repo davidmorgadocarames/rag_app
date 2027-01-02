@@ -32,6 +32,14 @@ class ItemResult:
     # pre-existing construction site) is a no-op, `compute_metrics` below then falls back to
     # `expected_doc` alone, exactly as before.
     expected_docs: tuple[str, ...] = ()
+    # Retrieved chunk ids/scores/rerank order, cited chunk ids and judge-verdict provenance
+    # for THIS item, built by
+    # `rag_app.eval.trace.build_retrieval_trace` -- a plain dict (never a dataclass) so every
+    # existing `json.dumps(vars(result), ...)` call site in `eval/gate.py` keeps working
+    # unchanged. `None` (every pre-existing construction site in the test suite) is a no-op:
+    # nothing in `compute_metrics` below reads this field, so attaching/omitting it can never
+    # change a score (see `test_trace_does_not_change_scoring`).
+    trace: dict[str, Any] | None = None
 
 
 @dataclass
@@ -118,6 +126,8 @@ class DialogueTurnResult:
     # T15.19.3 (abstain-contract): the observed abstention reason code, or None for a
     # non-abstained turn / a pre-existing construction site that predates this field.
     abstention_reason: str | None = None
+    # Same meaning/shape as `ItemResult.trace` above -- see that field's own comment.
+    trace: dict[str, Any] | None = None
 
 
 @dataclass

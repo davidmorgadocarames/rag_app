@@ -7,11 +7,14 @@
 //     404 regardless of who is asking.
 // (2) The preview harness (`/chat/stream-v2`, never linked from the real nav): with the
 //     backend MOCKED at the browser's own network layer (Playwright `page.route` -- the real
-//     `/stream/v2/*` routes do not exist to call in this shape, by design, same `page.route`
-//     technique `access-modes.spec.ts`'s own header comment already documents for a dormant/
-//     budget-constrained path) -- drives the three new UI states this block ships: streaming
-//     (append-only), Stop -> "stopped by user", and a dropped connection that reconnects with
-//     Last-Event-ID and never duplicates already-rendered text (idempotent by seq).
+//     `/stream/v2/*` routes do not exist to call in this shape, by design) -- drives the
+//     three new UI states this block ships: streaming (append-only), Stop -> "stopped by
+//     user", and a dropped connection that reconnects with Last-Event-ID and never
+//     duplicates already-rendered text (idempotent by seq). The page itself sits behind
+//     `FeatureGate` (dormant `streaming-v2`), so `/api/me/features` is ALSO mocked here --
+//     the same technique `rollout.spec.ts` uses to prove both FeatureGate outcomes for this
+//     exact page -- otherwise the gate's non-preview-all backend fails the gate closed and
+//     there is no composer to drive at all.
 import { expect, test } from "@playwright/test";
 
 import { loginAndReachChat } from "./helpers.ts";
@@ -56,6 +59,26 @@ test("streaming v2 preview: append-only render, Stop freezes 'stopped by user', 
   await expect(page).toHaveURL(/\/chat$/);
 
   const taskId = "11111111-1111-1111-1111-111111111111";
+
+  // `app/chat/stream-v2/page.tsx` is wrapped in `FeatureGate` for the `streaming-v2`
+  // feature, which is `stage="dormant"` (backend/src/rag_app/features.py) -- the gate's e2e
+  // backend never runs with `preview_all=True` (test 1 above proves the real BFF routes are
+  // still a genuine 404), so the real `/me/features` response never lists `streaming-v2` and
+  // `FeatureGate` fails closed to the not-found page, leaving no placeholder for the fill()
+  // below to ever find (a 90s timeout, not a login race -- this mock was simply missing).
+  // Mocked here the SAME way `rollout.spec.ts` already proves both FeatureGate outcomes for
+  // this exact page.
+  await page.route("**/api/me/features", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        features: [
+          { id: "streaming-v2", name: "Streaming v2", rollout: "on", enabled_for_me: true },
+        ],
+      }),
+    });
+  });
 
   await page.route("**/api/stream/v2/chat", async (route) => {
     await route.fulfill({

@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import logging
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -91,6 +92,8 @@ V2_RESULTS_PATH = EVAL_DIR / "golden_set_v2_results.json"
 # ``gate.EVAL_DIR`` (several pre-existing ones do) redirects artefact writes too, with no
 # extra monkeypatch line needed and no risk of writing into the real repo during a test.
 ARTEFACTS_DIR = EVAL_DIR / "artefacts"
+
+logger = logging.getLogger(__name__)
 
 _REGRESSION_EPSILON = 0.02
 _METRIC_KEYS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
@@ -889,10 +892,25 @@ def _write_v1_artefacts(
             "correct": result.correct,
             "deterministic_failures": deterministic,
             "env_hash": env_hash,
+            # See rag_app.eval.trace.build_retrieval_trace's own docstring -- already a
+            # plain dict (or None), so no extra serialisation step is needed here.
+            "trace": result.trace,
         }
-        (directory / _artefact_filename(result.id)).write_text(
-            json.dumps(row, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        _write_artefact_file(directory / _artefact_filename(result.id), row)
+
+
+def _write_artefact_file(path: Path, row: dict[str, Any]) -> None:
+    """Writes one per-item artefact JSON file -- an OSError here (the retrieval trace field
+    makes this write bigger, and bigger makes a disk-full/permission failure more likely to
+    actually happen) is logged and swallowed, never raised: this file is diagnostic-only
+    (same "never crash the whole eval run over a diagnostic-only file" principle already
+    documented on `_write_v1_artefacts` above for a missing golden-set id) -- the exam's own
+    scores are already computed and written before this function is ever called, so a failed
+    artefact write must never take the real verdict down with it."""
+    try:
+        path.write_text(json.dumps(row, indent=2, sort_keys=True), encoding="utf-8")
+    except OSError:
+        logger.warning("could not write exam artefact %s", path, exc_info=True)
 
 
 def _write_v2_artefacts(
@@ -946,10 +964,9 @@ def _write_v2_artefacts(
             "latency_s": result.latency_s,
             "router_latency_s": result.router_latency_s,
             "env_hash": env_hash,
+            "trace": result.trace,
         }
-        (directory / _artefact_filename(turn_id)).write_text(
-            json.dumps(row, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        _write_artefact_file(directory / _artefact_filename(turn_id), row)
 
 
 def main(

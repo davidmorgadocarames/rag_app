@@ -8,6 +8,9 @@ pre-commit==4.0.1
 # Gate tooling: dependency-audit step (T11.0.7) and the gate-project isolation test.
 pip-audit==2.10.1
 PyYAML==6.0.3
+# dev/eval tooling only -- scripts/enterprise/generate_images.py's E7 image fixtures, never
+# imported by the shipped backend/src/rag_app tree.
+Pillow==13.0.0
 # Gate tooling: workflow-lint step (T15.12.2) -- security audit of .github/workflows/*.yml
 # (unpinned actions, excessive permissions, credential persistence, template injection).
 zizmor==1.33.1

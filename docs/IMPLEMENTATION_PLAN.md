@@ -1,4 +1,7 @@
-# Implementation Plan — SecRAG
+# Implementation Plan — SecRAG (original phase 0-10 build plan, historical)
+
+> This is the original build plan for the first ten phases (the MVP) — kept as the as-built
+> record of how that initial sequence was ordered. Later phases are tracked elsewhere.
 
 Step-by-step build sequence. Each phase is a small, shippable increment that keeps CI green and, from
 Phase 4 on, must pass the evaluation gate before deploy. Phases map to the roadmap in the README.
