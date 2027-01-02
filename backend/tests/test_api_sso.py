@@ -221,6 +221,52 @@ def test_an_admin_shaped_claim_grants_nothing(
         assert user.role == "user"
 
 
+def test_a_callback_department_id_query_param_is_ignored(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Edge case (docs/security/FIELD_ACCESS.md `department_id` row): `sso_callback`'s
+    signature (`rag_app.api.sso.sso_callback`) declares only `code`/`state`/`error` -- no
+    department-shaped field exists on this route at all, unlike the admin-only
+    `/admin/sso/group-map` body. A client appending its own `department_id` to the callback
+    URL, pointing at a department it is not entitled to, must have zero effect: the
+    department actually granted still comes only from the verified ID token's own group
+    claim against the admin-managed mapping table."""
+    group_value = f"eng-team-{uuid.uuid4().hex[:8]}"
+    with Session(api_env) as session:
+        engineering = session.scalar(select(Department).where(Department.code == "engineering"))
+        hr = session.scalar(select(Department).where(Department.code == "hr"))
+        assert engineering is not None
+        assert hr is not None
+        session.add(SsoGroupDepartmentMap(group_value=group_value, department_id=engineering.id))
+        session.commit()
+        attacker_target_department_id = str(hr.id)
+    email = f"sso-{uuid.uuid4().hex[:8]}@example.test"
+    _mock_oidc(
+        monkeypatch,
+        {
+            "iss": ISSUER,
+            "sub": f"sub-{uuid.uuid4().hex[:8]}",
+            "email": email,
+            "email_verified": True,
+            "groups": [group_value],
+        },
+    )
+    client = _client()
+    client.cookies.set(STATE_COOKIE_NAME, _state_cookie())
+    response = client.get(
+        "/auth/sso/callback?code=abc&state=test-state"
+        f"&department_id={attacker_target_department_id}",
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    with Session(api_env) as session:
+        from rag_app.db.models import User
+
+        user = session.scalar(select(User).where(User.email == email))
+        assert user is not None
+    assert _department_code(api_env, user.id) == ["engineering"]
+
+
 def test_require_idp_mfa_refuses_a_login_without_an_mfa_factor(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

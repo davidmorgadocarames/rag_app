@@ -69,6 +69,15 @@ ADMIN_ONLY_FIELD_ALLOWANCES: dict[str, frozenset[tuple[str, str]]] = {
         {
             ("rag_app.api.schemas", "AdminCreateUserRequest"),
             ("rag_app.api.schemas", "AdminAssignDepartmentRequest"),
+            # Optional SSO (dormant/X13): the admin-managed claim-value -> department
+            # mapping table (`POST /admin/sso/group-map`), never a per-user department
+            # assignment -- an ordinary login never reaches this model at all (the OIDC
+            # callback route takes no department-shaped body/query field; the department a
+            # logging-in user ends up with is always resolved server-side from the verified
+            # ID token's own group claim against this same table, see
+            # `rag_app.sso.login.find_or_create_user`). Proven admin-gated the same way as
+            # the other two allowances below.
+            ("rag_app.api.schemas", "AdminSsoGroupMapCreate"),
         }
     ),
 }
@@ -168,8 +177,13 @@ def _routes_accepting(model: type) -> list[tuple[str, str]]:
     (not ``inspect.signature(...).parameters[...].annotation``) because ``rag_app.api.admin``
     has ``from __future__ import annotations`` -- a bare ``inspect.signature`` would see the
     STRING ``"AdminAssignDepartmentRequest"``, never the actual class, and silently find no
-    route for any model."""
-    app = create_app()
+    route for any model. ``preview_all=True`` (same shape
+    ``test_dormant_two_shape_walkers.py`` uses) so an allow-listed model served only by a
+    dormant router (X13 -- its routes are not mounted in the normal/prod shape) is still
+    found and its gate checked; this only ever ADDS routes to the flattened list the two
+    already-mounted allowances were already found on, it never removes or weakens anything
+    the prod-shape app already exposed."""
+    app = create_app(preview_all=True)
     found: list[tuple[str, str]] = []
     for route in iter_routes(app):
         if not isinstance(route, APIRoute):

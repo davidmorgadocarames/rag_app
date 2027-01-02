@@ -117,6 +117,12 @@ level.
 | `user_departments` | `*` | L1 | Covers `created_at`. |
 | `department_grants_pending` | `id`, `user_id`, `department_id`, `requested_by_admin_id` | L2 | A pending four-eyes approval request: `user_id`/`requested_by_admin_id` are opaque FKs to accounts (same pattern as `admin_actions.admin_user_id`); `department_id` carries the same access-scope sensitivity as above. `user_id` gets the same `secrag_purger` purge step as `user_departments`; `requested_by_admin_id` is deliberately left to its own `ON DELETE CASCADE` alone, no batched purge step (`backend/migrations/versions/0024_departments.py`'s own docstring). |
 | `department_grants_pending` | `*` | L1 | Covers `requested_at`. |
+| `sso_group_department_map` | `*` | L1 | Optional SSO (dormant), admin-addable lookup/config table mapping one IdP group-claim VALUE to a department (`rag_app.db.models.SsoGroupDepartmentMap`'s own docstring, `backend/migrations/versions/0029_sso_group_map.py`) — same reasoning as `departments`: no personal data, not tied to any one account. |
+| `sso_identities` | `user_id` | L2 | Opaque FK to the account (same pattern as `sessions.user_id`). |
+| `sso_identities` | `issuer` | L2 | Which IdP asserted this identity — a fixed, deployment-wide value (the configured `SSO_OIDC_ISSUER_URL`), not personal on its own; security-relevant metadata, same reasoning as `master_key_fingerprint`. |
+| `sso_identities` | `subject` | L3 | The IdP's own `sub` claim for this identity (RFC 7519) — some identity providers assert an email- or username-shaped value here, so treated as personal data like `users.email`; not Fernet-encrypted today for the same plaintext/searchable-unique-lookup trade-off already documented for `users.email`/`sessions.device_hint` in §1's L3 row (the `(issuer, subject)` pair must be exact-matched on every login). |
+| `sso_identities` | `department_id` | L2 | The one department SSO itself most recently granted this account, re-resolved from the IdP's group claim on every login — same access-scope reasoning as `user_departments.department_id`; never client-writable (`docs/security/FIELD_ACCESS.md`). |
+| `sso_identities` | `*` | L1 | Covers `id`/`created_at`. |
 
 ## 3. Known gap: `stream_events.data`
 
