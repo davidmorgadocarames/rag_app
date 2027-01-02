@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
 from rag_app.eval.dataset import Dialogue, GoldenItem, PreparedReply
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult, looks_like_clarifying_question
+from rag_app.eval.trace import build_retrieval_trace
 from rag_app.llm import ChatClient, Message, OllamaChat, SchemaT, Usage, make_chat_client
+
+if TYPE_CHECKING:
+    # Type-only: `reranking`/`retrieval` are imported lazily at call sites below (existing
+    # convention in this module), never at module load time.
+    from rag_app.retrieval import RetrievedChunk
 
 
 def _doc_slug(chunk_uid: str) -> str:
@@ -137,6 +144,7 @@ def evaluate(
     ``active`` -- unchanged. An explicit version is the shadow exam's own entry point
     (:mod:`rag_app.eval.shadow`): it searches that version WITHOUT ever activating it.
     """
+    from rag_app.eval.determinism_check import REPEAT_RUNS, load_unstable_item_ids, majority_vote
     from rag_app.eval.judge import judge_correctness
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
@@ -147,6 +155,12 @@ def evaluate(
     # T11.4.1: the ONE process-wide shared instance (same as the live API) — one load for
     # the whole golden-set run, not one per item.
     reranker = get_shared_reranker()
+    # Items the determinism check's last committed real run found unstable (answer text
+    # varies run-to-run at temperature 0, even though the retrieval ranking does not) --
+    # repeated+majority-voted below so one unlucky generation can never flip the exam gate's
+    # verdict for exactly these items. Load-sensitive (bounded cost): every other item still
+    # runs once, as before; a missing/unreadable report means no item gets repeated.
+    unstable_ids = load_unstable_item_ids()
 
     results: list[ItemResult] = []
     for item in items:
@@ -178,6 +192,37 @@ def evaluate(
             correct = False
         else:
             correct = judge_correctness(chat, item.question, item.ground_truth, answer.text)
+            # This item's answer text was found to vary run-to-run at temperature 0: the SAME
+            # retrieved chunks are reused (retrieval itself was already found stable for every
+            # such item), only the answer+judge step repeats, so the majority verdict can never
+            # be skewed by a ranking that happened to differ on one of the repeats.
+            if item.id in unstable_ids and item.prepared_reply is None:
+                verdicts = [correct]
+                for _ in range(REPEAT_RUNS - 1):
+                    # Merge-time reminder: once an output-language notice kwarg exists on
+                    # answer_from_chunks, pass the same value here as the call above so repeated
+                    # runs of one item stay consistent with the original call's language notice.
+                    repeat_answer = answer_from_chunks(item_chat, item.question, chunks)
+                    verdicts.append(
+                        False
+                        if repeat_answer.abstained
+                        else judge_correctness(
+                            chat, item.question, item.ground_truth, repeat_answer.text
+                        )
+                    )
+                correct = majority_vote(verdicts)
+
+        # A pure read of data already computed above -- never a new LLM call, so this can
+        # never change the correctness/grounded/abstained verdicts just computed (see
+        # rag_app.eval.trace's own module docstring).
+        trace = build_retrieval_trace(
+            chunks=chunks,
+            cited_chunk_uids=[c.chunk_uid for c in answer.citations],
+            answerable=item.answerable,
+            abstained=answer.abstained,
+            correct=correct,
+            abstention_no_claims=None,  # v1 `evaluate()` never calls judge_no_claims
+        )
 
         results.append(
             ItemResult(
@@ -191,6 +236,7 @@ def evaluate(
                 answer_text=answer.text,
                 abstention_reason=answer.abstention_reason,
                 expected_docs=item.expected_docs,
+                trace=trace,
             )
         )
     return results
@@ -297,7 +343,11 @@ def evaluate_dialogues(
     from rag_app.assistant.fast_path import generate_chitchat_reply
     from rag_app.assistant.memory import format_last_turn, summarize_turn
     from rag_app.assistant.output_guard import guard_reply
-    from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
+    from rag_app.assistant.replies import (
+        clarifying_reply,
+        generate_offtopic_reply,
+        unsupported_language_reply,
+    )
     from rag_app.eval.judge import judge_correctness, judge_no_claims
     from rag_app.generation import Answer, _coverage_followup_answer, answer_from_chunks
     from rag_app.indexing import get_active_corpus_version
@@ -336,6 +386,11 @@ def evaluate_dialogues(
             # docstring (a no-op for every turn that has never been version-scoped).
             turn = raw_turn.effective(resolved_corpus_version)
             start = time.perf_counter()
+            # Default for every zero-retrieval branch below (coverage-followup/chitchat/
+            # ambiguous/off_topic) -- only the real `retrieve()` branch reassigns this;
+            # `build_retrieval_trace` below then sees an empty-but-present trace row
+            # instead of crashing/omitting the turn.
+            chunks: list[RetrievedChunk] = []
 
             # Block `coverage-followup-eval`: the FOURTH entry point for the deterministic
             # "what is left to explain?" short-circuit (`generation._coverage_followup_answer`,
@@ -363,6 +418,11 @@ def evaluate_dialogues(
                 observed_intent = decision.intent
                 used_fast_path = decision.used_fast_path
                 router_latency_s = decision.router_latency_s
+                # A message with positive evidence of a language that is neither English nor
+                # Spanish still gets a normal answer attempt below -- the fixed, bilingual
+                # notice is APPENDED to whatever reply comes back, through every
+                # `guard_reply` call (and `answer_from_chunks`) below.
+                notice = unsupported_language_reply() if decision.unsupported_language else None
 
                 # T14.3.1/T14.3.3/T14.3.4 (block 14-D1): the THIRD entry point for the
                 # chitchat/ambiguous/off_topic conversational replies -- same dispatch as
@@ -371,7 +431,11 @@ def evaluate_dialogues(
                 if decision.intent == "chitchat":
                     reply = generate_chitchat_reply(chat, turn.message, decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="chitchat", language=decision.language, citation_count=0
+                        reply,
+                        kind="chitchat",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
@@ -380,14 +444,22 @@ def evaluate_dialogues(
                     # more -- see `assistant.replies.clarifying_reply`'s own docstring.
                     reply = clarifying_reply(decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="clarification", language=decision.language, citation_count=0
+                        reply,
+                        kind="clarification",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
                 elif decision.intent == "off_topic":
                     reply = generate_offtopic_reply(decision.language)
                     reply, _ok = guard_reply(
-                        reply, kind="off_topic", language=decision.language, citation_count=0
+                        reply,
+                        kind="off_topic",
+                        language=decision.language,
+                        citation_count=0,
+                        append_notice=notice,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
@@ -417,7 +489,11 @@ def evaluate_dialogues(
                         else chat
                     )
                     answer = answer_from_chunks(
-                        turn_chat, gen_query, chunks, language=decision.language
+                        turn_chat,
+                        gen_query,
+                        chunks,
+                        language=decision.language,
+                        append_notice=notice,
                     )
             latency_s = time.perf_counter() - start
             previous_intent = observed_intent
@@ -456,6 +532,17 @@ def evaluate_dialogues(
             if answer.abstained:
                 abstention_no_claims = judge_no_claims(chat, turn.message, answer.text)
 
+            # A pure read of data already computed above -- see this module's `evaluate`'s
+            # identical comment / rag_app.eval.trace's own module docstring.
+            trace = build_retrieval_trace(
+                chunks=chunks,
+                cited_chunk_uids=[c.chunk_uid for c in answer.citations],
+                answerable=turn.answerable,
+                abstained=answer.abstained,
+                correct=correct,
+                abstention_no_claims=abstention_no_claims,
+            )
+
             results.append(
                 DialogueTurnResult(
                     dialogue_id=dialogue.id,
@@ -474,6 +561,7 @@ def evaluate_dialogues(
                     latency_s=latency_s,
                     router_latency_s=router_latency_s,
                     abstention_reason=answer.abstention_reason,
+                    trace=trace,
                 )
             )
     return results

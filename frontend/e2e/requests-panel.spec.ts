@@ -74,9 +74,14 @@ const LOCKOUT_THRESHOLD = 5;
 // deliberately done LATER, after the suspend real-effect check, not here).
 const USER_ROWS_COUNT = LOCKOUT_THRESHOLD + 1;
 
-// A real, launched, non-dev_only, rollout-eligible feature id -- DISTINCT from
-// switches.spec.ts's own "admin-api" target, so the two specs' rollout mutations can never
-// collide when Playwright runs them concurrently against the same shared e2e backend.
+// Fix round 3: this used to be asserted as a REAL, launched, rollout-eligible feature id. It
+// never was one -- `abuse-rate-limiting` matches the "abuse-" prefix `backend/tests/
+// test_rollout_never_switchable.py` permanently pins as non-switchable (a security/abuse
+// control can never be a rollout target), and that same test file asserts NO registry entry
+// is switchable today at all. The write below was always refused (422/400); this spec now
+// proves that honest refusal instead of a happy-path write that could never actually happen
+// (same "no real switchable id exists" reasoning switches.spec.ts's own header comment
+// documents for its own rollout section).
 const SWITCH_OFF_FEATURE_ID = "abuse-rate-limiting";
 const ROLLOUT_SWITCH_ID = `rollout:${SWITCH_OFF_FEATURE_ID}`;
 
@@ -99,9 +104,11 @@ async function csrfToken(page: Page): Promise<string | null> {
   return cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value ?? null;
 }
 
-/** Best-effort teardown mirroring switches.spec.ts's own resetRolloutSwitch -- clears the
- * rollout switch this spec sets via "Switch off feature" so a re-run never sees it left
- * disabled. Swallows its own errors (must never mask the test's real failure, if any). */
+/** Best-effort teardown mirroring switches.spec.ts's own resetRolloutSwitch. The write below
+ * is always refused today (see the fix-round-3 comment above), so this is normally a no-op
+ * safety net -- kept in case the registry ever adds a real switchable id here, so this spec
+ * never silently depends on a future code change to stay clean. Swallows its own errors
+ * (must never mask the test's real failure, if any). */
 async function resetSwitchOffFeature(page: Page): Promise<void> {
   try {
     const csrf = await csrfToken(page);
@@ -241,10 +248,15 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     await expect(lockedRow).not.toContainText(staleNote);
     await lockedRow.getByRole("button", { name: "Cancel" }).click();
 
-    // "Switch off feature" -- a real rollout:off write for a launched, non-dev_only id.
+    // "Switch off feature" -- this free-text action lets an admin attempt a rollout write
+    // for ANY feature id; the backend is the real authority and correctly, honestly refuses
+    // one that is not `switchable` (fix round 3: `abuse-rate-limiting` never is, see the
+    // const's own comment above) rather than silently pretending to succeed.
     await lockedRow.getByRole("button", { name: "Switch off feature" }).click();
     await lockedRow.getByLabel("Feature id").fill(SWITCH_OFF_FEATURE_ID);
     await lockedRow.getByRole("button", { name: "Confirm" }).click();
+    await expect(lockedRow).toContainText(/not switchable/);
+    await lockedRow.getByRole("button", { name: "Cancel" }).click();
     await expect(lockedRow.getByLabel("Feature id")).toHaveCount(0);
     await page.screenshot({
       path: "test-results/requests-screens/04-after-actions.png",

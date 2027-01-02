@@ -49,6 +49,7 @@ from rag_app.assistant.identity import classify_identity_question_with_language
 from rag_app.assistant.router import route
 from rag_app.cache import answer_cache_lookup, answer_cache_store, current_cache_generation
 from rag_app.corpus.profile import DEFAULT_PROFILE, CorpusProfile
+from rag_app.language_check import classify_language
 from rag_app.llm import ChatClient
 
 # T15.7.1 (block cache-A, DEC-068 = options 4+7): re-exported here, not only importable from
@@ -85,6 +86,14 @@ class Understanding:
     # Wall time of the LLM router call ALONE; ``None`` when the fast path matched (no router
     # call happened to time) -- never 0.0 as a stand-in for "not measured".
     router_latency_s: float | None
+    # Positive evidence the raw message is written in a language that is neither English nor
+    # Spanish (``language_check.classify_language(query) == "unsupported"``) -- never changes
+    # ``intent``/the normal fast-path/router flow below; a caller that wants to show the
+    # "language not supported" notice appends it to whatever reply the normal pipeline
+    # already produced (see ``assistant.replies.unsupported_language_reply`` and its call
+    # sites) instead of refusing to answer. The router itself is never widened to represent a
+    # third language (its own prompt stays a forced EN/ES binary).
+    unsupported_language: bool = False
 
 
 def understand(
@@ -100,7 +109,13 @@ def understand(
     privacy question (see below); otherwise the LLM router (T14.2.3).
     ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own ``Understanding.intent``,
     forwarded unchanged to :func:`rag_app.assistant.router.route` -- see that function's own
-    docstring for why this is a caller-tracked flag, never guessed from ``last_turn`` text."""
+    docstring for why this is a caller-tracked flag, never guessed from ``last_turn`` text.
+
+    ``Understanding.unsupported_language`` is computed here from the raw ``query`` but never
+    changes anything below -- the fast path, the identity/capability/privacy check and the
+    router still run exactly as before, for every message, so a normal answer is still
+    attempted even when the flag is set (see that field's own docstring for why)."""
+    unsupported_language = classify_language(query) == "unsupported"
     fast_language = match_fast_path(query)
     if fast_language is not None:
         metrics.observe_understanding_intent("chitchat")
@@ -111,6 +126,7 @@ def understand(
             clarification=None,
             used_fast_path=True,
             router_latency_s=None,
+            unsupported_language=unsupported_language,
         )
     # An identity/capability/privacy question (including an adversarial override attempt,
     # "act as...", "forget who you are") is itself a `chitchat` question -- the router's own
@@ -132,6 +148,7 @@ def understand(
             clarification=None,
             used_fast_path=True,
             router_latency_s=None,
+            unsupported_language=unsupported_language,
         )
     start = time.perf_counter()
     router_out = route(
@@ -153,6 +170,7 @@ def understand(
         clarification=router_out.clarification,
         used_fast_path=False,
         router_latency_s=router_latency_s,
+        unsupported_language=unsupported_language,
     )
 
 
