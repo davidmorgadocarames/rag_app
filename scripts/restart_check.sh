@@ -238,8 +238,13 @@ db_sql() { compose "$1" exec -T db psql -U rag -d rag -X -tAc "$2"; }
 COOKIE_DIR="$(mktemp -d)"
 SESSION_COOKIE_FILE="$COOKIE_DIR/session"
 CSRF_COOKIE_FILE="$COOKIE_DIR/csrf"
+# Same FILE-not-variable reasoning as the cookie files above -- `totp_code_fresh` below is
+# always called as `x="$(totp_code_fresh ...)"`, a command substitution subshell, so a plain
+# variable it set would never be visible to the NEXT call either.
+LAST_TOTP_STEP_FILE="$COOKIE_DIR/last_totp_step"
 : >"$SESSION_COOKIE_FILE"
 : >"$CSRF_COOKIE_FILE"
+: >"$LAST_TOTP_STEP_FILE"
 _absorb_set_cookie() {  # <raw "Set-Cookie: name=value; ..." header line>
   local rest name value
   rest="$(sed -E 's/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]: *//' <<<"$1")"
@@ -280,13 +285,46 @@ json_get_bool() { python3 -c 'import json,sys; print(bool(json.load(sys.stdin).g
 
 # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1, no exemption): login() now forces every
 # account through an MFA step before a session is fully usable -- this script's own
-# bootstrapped account is no exception. `totp_code` computes a real RFC 6238 code from the
-# account's own secret INSIDE the backend container (`compose exec`, the one place `pyotp`
-# -- a backend dependency, not installed in this script's bare host `python3` -- is already
-# guaranteed present), the same primitive `frontend/e2e/totp.ts` uses for Playwright.
-totp_code() {  # <project> <secret>
-  compose "$1" exec -T backend python -c \
-    'import pyotp, sys; print(pyotp.TOTP(sys.argv[1]).now())' "$2"
+# bootstrapped account is no exception. `totp_code_fresh` computes a real RFC 6238 code from
+# the account's own secret INSIDE the backend container (`compose exec`, the one place
+# `pyotp` -- a backend dependency, not installed in this script's bare host `python3` -- is
+# already guaranteed present), the same primitive `frontend/e2e/totp.ts` uses for Playwright.
+#
+# It first waits out the rest of the CURRENT 30s step whenever it is the same step
+# `$LAST_TOTP_STEP_FILE` already names (every earlier call this script made). `claim_totp_
+# step` (mfa.py) atomically refuses a code whose step is not STRICTLY newer than the last one
+# this account already claimed -- a real replay guard, never weakened here. The wall-clock
+# race this fixes is this script's OWN: enrolling MFA and then logging in again (after a
+# restart cycle that can finish in well under 30s) used to compute two codes for the SAME
+# step, the second one correctly refused as a replay.
+#
+# The step index AND the code are derived from the SAME timestamp inside ONE python call --
+# never a separate `date` call for the step and a separate pyotp `.now()` call for the code
+# (an earlier version of this fix did exactly that, and a real 30s boundary landing between
+# the two calls could desync which step this script RECORDS as used from the step the code
+# it actually sends corresponds to). `pyotp.TOTP(...).at(step * 30)` computes the code for
+# the EXACT step just read, not "whatever `.now()` reads a moment later".
+#
+# The last step claimed is read from/written to `$LAST_TOTP_STEP_FILE` (never a plain
+# variable -- every call site reads this function's result via `x="$(totp_code_fresh ...)"`,
+# a command-substitution subshell, so a variable assignment inside it never survives to the
+# next call, same reasoning as the cookie files above).
+totp_code_fresh() {  # <project> <secret>
+  local last target out
+  last="$(cat "$LAST_TOTP_STEP_FILE" 2>/dev/null || true)"
+  if [ -n "$last" ]; then
+    target=$(( (last + 1) * 30 ))
+    while [ "$(date +%s)" -lt "$target" ]; do sleep 1; done
+  fi
+  out="$(compose "$1" exec -T backend python -c '
+import sys, time
+import pyotp
+step = int(time.time() // 30)
+print(step)
+print(pyotp.TOTP(sys.argv[1]).at(step * 30))
+' "$2")"
+  printf '%s' "$(head -n1 <<<"$out")" >"$LAST_TOTP_STEP_FILE"
+  tail -n1 <<<"$out"
 }
 
 # complete_login_mfa <project> <login_res>: given `http POST /auth/login`'s own "<body>\n
@@ -302,7 +340,7 @@ complete_login_mfa() {
   body="$(body_of "$res")"
   required="$(json_get_bool mfa_required <<<"$body")"
   [ "$required" = True ] || { echo "$res"; return; }
-  code="$(totp_code "$project" "$MFA_SECRET")"
+  code="$(totp_code_fresh "$project" "$MFA_SECRET")"
   http POST /auth/login/mfa "{\"code\": \"$code\"}"
 }
 
@@ -357,7 +395,7 @@ res="$(http POST /auth/login "$creds")"
 # T15.24.1 fix round 1: a brand-new account (just bootstrapped, no UserMfa row) is forced
 # through enrolment before any other route works (ASVS V6.3.3, DEC-156 Q1 -- no exemption,
 # demo accounts included). Complete it the same way a real first login would: enrol, confirm
-# with a real code (computed inside the backend container, see `totp_code` above).
+# with a real code (computed inside the backend container, see `totp_code_fresh` above).
 # `/account/mfa/confirm` also satisfies THIS session's own login-MFA proof (auth.py's
 # `mfa_confirm`) -- no separate `/auth/login/mfa` call needed for this first login.
 mfa_enrollment_required="$(json_get_bool mfa_enrollment_required <<<"$(body_of "$res")")"
@@ -366,7 +404,7 @@ mfa_enrollment_required="$(json_get_bool mfa_enrollment_required <<<"$(body_of "
 res="$(http POST /account/mfa/enroll "{\"current_password\": \"$password\"}")"
 [ "$(status_of "$res")" = 200 ] || fail "mfa enrol" "HTTP $(status_of "$res") on /account/mfa/enroll"
 MFA_SECRET="$(json_get secret <<<"$(body_of "$res")")"
-mfa_code="$(totp_code "$project" "$MFA_SECRET")"
+mfa_code="$(totp_code_fresh "$project" "$MFA_SECRET")"
 res="$(http POST /account/mfa/confirm "{\"current_password\": \"$password\", \"code\": \"$mfa_code\"}")"
 [ "$(status_of "$res")" = 200 ] || fail "mfa confirm" "HTTP $(status_of "$res") on /account/mfa/confirm"
 say "forced-enrolment MFA completed for the dedicated account"
@@ -391,7 +429,7 @@ say "conversation created (one encrypted user message)"
 # login-MFA step (T15.24.1 fix round 1 -- MFA is already enabled on this account since step
 # 3, so this always needs /auth/login/mfa, never the enrolment flow again), read the
 # conversation, decrypt check. <project> is whichever compose project currently answers on
-# $API (`totp_code`'s own `compose exec` target).
+# $API (`totp_code_fresh`'s own `compose exec` target).
 login_and_read() {
   local step="$1" proj="$2" res first
   res="$(http POST /auth/login "$creds")"

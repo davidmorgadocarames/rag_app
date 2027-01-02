@@ -102,6 +102,18 @@ else
   # change while this script runs.
   listening_ports="$(ss -ltn 2>/dev/null | awk '{print $4}')"
 
+  # Index the snapshot into a pure-bash lookup table ONCE, rather than re-spawning
+  # `printf | grep` (two more processes) for every candidate port below. Besides the
+  # avoidable overhead, a probe that re-forks per port is not fail-safe: on a loaded
+  # machine a transient failure of either subprocess (killed, refused to fork) makes that
+  # one grep look like "no match" -- i.e. "free" -- for a port that is actually busy. A
+  # pure in-memory lookup has no such failure mode.
+  declare -A busy_ports=()
+  while IFS= read -r addr; do
+    [ -n "$addr" ] || continue
+    busy_ports["${addr##*:}"]=1
+  done <<<"$listening_ports"
+
   # Every OTHER worktree's own saved block counts as busy too, even while that worktree's
   # stack is currently down: nothing is listening yet, but picking the same block would
   # collide the moment both stacks come up, and -- once this run persists its own choice --
@@ -126,9 +138,7 @@ else
     done
     for offset in 0 1 2 3 4 5; do
       port=$(( block_base + offset ))
-      if printf '%s\n' "$listening_ports" | grep -q ":${port}\$"; then
-        return 1
-      fi
+      [ -n "${busy_ports[$port]:-}" ] && return 1
     done
     return 0
   }

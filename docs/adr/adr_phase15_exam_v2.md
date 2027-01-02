@@ -431,6 +431,66 @@ a shrinking or stale golden set would produce.
   discipline (triage happens before the one promotion, never at promotion time), not a new
   gap this block introduces.
 
+## Candidate model exams can never clobber the active model's own cache (2026-12-24)
+
+A post-merge review found that `rag_app.models_catalog.exam_gate.run_model_exam` (a per-model
+exam runner, dormant today — it has no caller outside its own module and tests) overrides
+`LLM_MODEL` to point the golden-set v2 exam at a CANDIDATE catalogue entry and then calls
+`gate.main([])` unmodified. Before this fix, that call wrote the candidate's own answers into
+the exact same `eval/results.json`/`eval/golden_set_v2_results.json` that the cache-provenance
+check described above (2026-12-23) trusts as "the ACTIVE model's last real gate run" — the
+provenance match was on `corpus_version` + both golden-set hashes + `verdict == "PASS"` alone,
+with no model identity at all, so a candidate run with the same corpus version and golden set
+could silently replace the active model's cached evidence with a different model's answers.
+
+**Two independent fixes, applied together (defence in depth, not either/or).**
+
+1. **Explicit, traversal-proof path isolation — never a mutable global.** `gate.main()` now
+   accepts optional `results_path`/`v2_results_path` keyword arguments (defaulting to the
+   existing `RESULTS_PATH`/`V2_RESULTS_PATH` module attributes, read at call time, so every
+   existing caller/test is unaffected). `run_model_exam` computes a candidate-only directory
+   (`eval/candidates/<sanitised slug>-<12 hex chars of the RAW model id's own sha256>/`, see
+   `exam_gate._candidate_results_dir`) and passes it to `gate.main()` as these EXPLICIT
+   arguments — it never mutates `gate.RESULTS_PATH`/`gate.V2_RESULTS_PATH` at all. Two
+   candidate exams, or a candidate and a real active gate run, can therefore run
+   **concurrently in the same process** and never race over shared mutable state, not just
+   "never clobber the same file" (an earlier version of this fix redirected the module globals
+   for the call's duration, which protected against two SEQUENTIAL calls but not two
+   overlapping ones in the same process — a devil's-advocate review caught this and it was
+   fixed before merge). The directory name's hash suffix is derived from the RAW id, never
+   just the sanitised slug, so two ids that sanitise to the same (or an empty) slug still get
+   two different directories; the slug alphabet excludes `.` and `/` entirely, so it can never
+   spell `.` or `..` or add a path component (the earlier version's sanitiser allowed `.`,
+   so a model id of exactly `".."` passed through unchanged and resolved to `eval/candidates/..`
+   == `eval/` — the active results directory; also caught before merge). As a final,
+   independent safety net, `_candidate_results_dir` asserts the resolved directory is inside
+   the resolved `eval/candidates` root before returning it, failing closed rather than trusting
+   the construction above alone.
+2. **Model identity in the cache key.** `gate._write_results_provenance` now also writes
+   `active_model` (`Settings.llm_model` / `LLM_MODEL` at the time of the run, read fresh —
+   `get_settings()` is uncached). `rag_app.eval.shadow._cache_is_fresh` now also requires this
+   field to match the CURRENT active model before trusting a cached run; a missing field (a
+   cache written before this fix) or a mismatched one (a different model, or the same model at
+   a different engine tag/quantisation — treated as a different identity) both fail closed,
+   same direction as every other provenance mismatch already described above.
+
+**Corrupted cache files never crash the shadow exam.** `_load_cached_v1`/`_load_cached_v2` now
+catch a malformed or non-object JSON cache file and treat it exactly like a missing one (re-run
+the active side) instead of propagating the parse error.
+
+### Self-reported boundaries
+
+- **`run_model_exam` is dormant today.** No route, cron or script calls it yet (confirmed by
+  the post-merge review that found this gap). Both fixes above apply regardless, since the
+  provenance/path-isolation discipline has to exist before the first caller is wired up, not
+  be retrofitted once it ships live.
+- **The model identity is the literal `LLM_MODEL` string (engine tag), not a separate
+  "digest" field.** The catalogue has no independent digest/hash per entry today; the engine
+  tag already encodes the build/quantisation distinction this fix needs (two different tags
+  of "the same" logical model compare as different identities), but a future catalogue change
+  that reuses one tag for two different underlying artefacts would not be caught by this check
+  alone.
+
 ## Output-language measurement (offline, no runtime check yet)
 
 A security review had flagged that nothing in the pipeline verifies a grounded reply actually
@@ -481,3 +541,86 @@ raised against building that check blind.
   code/id/citation-laden text is intentionally reported as undetermined rather than guessed;
   a production-grade detector (if ever needed beyond this offline measurement) would need a
   larger evaluated stopword/n-gram set or a dedicated library, not assumed here.
+
+## Per-item retrieval trace + a one-off determinism check
+
+Context item 3 above ("a failed exam item's only diagnostic trail was an aggregate metric
+number") is closed here for the chunk-level detail an aggregate score has always discarded:
+which chunks were retrieved, in what order, with what score, which of them the answer actually
+cited, and whether the correctness verdict came from a real LLM judge call at all.
+
+**What the trace stores.** `rag_app.eval.trace.build_retrieval_trace` is a pure function
+(no LLM call, no DB access) called from `eval.runner.evaluate`/`evaluate_dialogues` right after
+an item/turn's answer and judge verdict are already computed — attaching it can never change a
+score, because nothing in `eval.metrics.compute_metrics`/`compute_dialogue_metrics` reads it.
+Per item/turn, as a plain JSON-serialisable dict on `ItemResult.trace`/`DialogueTurnResult.trace`
+(threaded into the existing per-item artefact row `eval/gate.py`'s `_write_v1_artefacts`/
+`_write_v2_artefacts` already write — never a second artefact file):
+
+- `retrieved`: `[{chunk_uid, heading (truncated to 200 chars), score, rank}]`, in the EXACT
+  order `reranking.retrieve()` returned (the post-rerank order, not the pre-rerank fusion
+  order — that is what actually reached the model/user, and what an "explain a failure" trace
+  needs to reconstruct).
+- `cited_chunk_uids`: the chunk ids the answer's own `Citation` list names.
+- `cited_not_retrieved`: any cited id NOT in `retrieved` — a real, known failure class
+  (citing outside the retrieved range) surfaced explicitly instead of silently dropped.
+- `correct` / `abstention_no_claims`: the same plain booleans already on `ItemResult`/
+  `DialogueTurnResult`.
+- `verdict_source`: `"llm_judge"` (the correctness judge was actually called — only possible
+  for an answerable, non-abstained item), `"deterministic_abstained"` (the item abstained, so
+  `eval.runner` set `correct=False` directly — no judge call happened at all, covering every
+  abstention cause including a deterministic groundedness short-circuit upstream — never
+  silently attributed to the LLM judge), or `"not_applicable"` (an unanswerable item/turn —
+  `correct` is always `None`).
+
+No secret/PII risk: every input is the exam's own synthetic golden-set corpus, never a real
+account. The trace never stores a chunk's own body text, only its id/truncated heading/score —
+bounded size regardless of how long the underlying corpus text is.
+
+**Self-reported boundary.** `verdict_source` distinguishes "an LLM judge call happened" from
+"it did not" for the correctness verdict precisely (derived from `answerable`/`abstained`,
+already known to the runner with no new instrumentation) — it does NOT separately distinguish,
+for a non-abstained `grounded=False` answer, whether `generation.check_groundedness`'s own
+deterministic rank-claim short-circuit or its LLM groundedness judge decided that groundedness
+verdict: both map to the same `abstention_reason="contradictory_evidence"` one layer up and
+neither is currently surfaced past `generation.answer_from_chunks`'s boundary. Resolving that
+finer distinction would mean exposing additional internal state from `generation.py`, outside
+this change's own scope (`eval/gate.py`/`eval/trace.py`/`eval/runner.py`/`eval/metrics.py`
+only) — left for later if a real failure ever needs it.
+
+### Determinism check
+
+Every call this pipeline makes already pins `temperature=0.0` (the answer call in
+`generation.answer_from_chunks`, the groundedness check inside it, the correctness/no-claims
+judges in `eval.judge`) — the fixed-seed/temperature-0 determinism story phase 14's own ADR
+already tells (see "Related" above). This asks whether reality actually lives up to that
+promise: `rag_app.eval.determinism_check` (a standalone script, same convention as
+`validate_groundedness.py`/`validate_judge.py` — **not** wired into `scripts/gate.sh`'s
+per-run steps, proportional rigour, a one-off measurement) runs each golden-set item's
+retrieve + answer 3x and compares (a) the post-rerank chunk-id ranking and (b) the exact answer
+text. A scripted `prepared_reply` item is skipped (nothing real to repeat); one run's own
+exception is reported as that item's `"error"` status without aborting the check for every
+other item. A purely cosmetic citation-bracket-order difference (same cited-chunk SET,
+different `[n]` order) is reported as `"differs"` on the raw, exact-text signal (the honest raw
+signal this check is meant to give) with a SEPARATE `citation_set_stable` flag alongside it,
+rather than either hiding it or overstating it as full instability.
+
+**Real result** (one run against the committed `eval/golden_set.jsonl`, 17 items, local Ollama
+qwen2.5:7b-instruct-q4_K_M + bge-m3, full report committed at `eval/determinism_check.json`):
+10 stable, 5 differ, 2 skipped (scripted), 0 errored. For every one of the 5 differing items
+(`sqli-prevent`, `sqli-prepared`, `sqli-least-priv`, `injection-what`, `bac-prevent`) the
+post-rerank ranking AND the cited-chunk set were identical across all three runs —
+`ranking_stable=true`, `citation_set_stable=true` — only the exact answer text's wording
+differed (`text_stable=false`). So the real instability found here is in the model's own
+generated phrasing, at the local Ollama serving stack, not in retrieval/reranking and not in
+which sources the answer actually used.
+
+**The gating rule, applied:** repeated runs become part of the regular exams ONLY if this
+check's `differs` list is non-empty. This run's `differs` list is non-empty (5 items) — repeated
+runs should join the exams for those items; deciding exactly how (every item vs. only the
+affected ones, and whether the wording-only nature of the difference changes the right answer)
+is a follow-up decision, not made here. A nightly thermometer already run elsewhere (a
+DIFFERENT mechanism — run-to-run flip-rate stability over many nights, not a one-off
+temperature-0 sanity check) keeps reporting flip-rate only; if a future, larger determinism run
+ever finds differences in retrieval ranking or the cited-chunk set itself (not just wording), it
+would need to become a per-item *averaged* metric instead.

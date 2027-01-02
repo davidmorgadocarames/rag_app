@@ -18,6 +18,15 @@ in the SAME transaction (see ``rag_app.api.admin_switches``) -- this module only
 table's own read/write/validate contract, not "how was this access logged", so a future
 second caller (e.g. a CLI) is never tempted to skip the audit call by assuming this module
 already did it.
+
+**Last-active-admin guard (security review 2026-12-22 M2).** :func:`set_switch` itself
+refuses (raises :class:`LastActiveAdminError`) to ENGAGE an ``accounts:suspend_user:<id>``
+switch when ``<id>`` is the only remaining live, non-suspended admin -- moved HERE (from a
+copy that used to live only in ``rag_app.api.admin_switches``) so every caller inherits the
+same, race-safe (``FOR UPDATE`` row lock) check without re-implementing it: the generic
+``/admin/switches`` route, the requests-panel ``suspend_user`` action
+(``rag_app.api.admin_requests``), and the inactivity cycle's own admin-deactivate step
+(``rag_app.accounts.inactivity.run_inactivity_cycle``) all go through this one gate now.
 """
 
 from __future__ import annotations
@@ -27,12 +36,29 @@ import uuid
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from rag_app.alerts.events import sanitise_free_text
-from rag_app.db.models import Switch
-from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
+from rag_app.db.models import Department, Switch, User
+from rag_app.rollout import (
+    DEPARTMENT_GROUP_PREFIX,
+    ROLE_GROUP_PREFIX,
+    ROLLOUT_MODES,
+    RolloutMode,
+    validate_rollout_target,
+)
+
+# The fixed half of a rollout `groups` row's vocabulary -- a
+# user's OWN role, never a second source of truth for "what roles exist" (duplicated here,
+# not imported from `rag_app.authz.ROLE_PERMISSIONS`, specifically to avoid a real import
+# cycle: `authz` imports `rag_app.api.auth`, which imports `rag_app.api.deps`, which imports
+# THIS module -- see `rollout.require_rollout`'s own docstring for the same constraint).
+# Namespaced with `ROLE_GROUP_PREFIX` (DA review): a department whose code happens to equal
+# a role name (e.g. one literally coded "admin") must never satisfy a role-scoped group.
+_VALID_ROLE_GROUPS: frozenset[str] = frozenset(
+    {f"{ROLE_GROUP_PREFIX}user", f"{ROLE_GROUP_PREFIX}admin"}
+)
 
 SwitchCategory = Literal["chat", "agent_tools", "accounts", "email", "models", "general", "rollout"]
 
@@ -65,6 +91,22 @@ _MAX_REASON_LEN = 500
 class SwitchValidationError(ValueError):
     """Raised for any switch write that fails this module's own validation -- never a bare
     ``ValueError``/DB constraint error, so every caller can catch one thing."""
+
+
+class LastActiveAdminError(SwitchValidationError):
+    """Raised by :func:`set_switch` instead of writing the row when engaging
+    ``accounts:suspend_user:<id>`` would leave no live, non-suspended admin account (security
+    review 2026-12-22 M2) -- a subclass of :class:`SwitchValidationError` so an old caller
+    that only catches the base class still gets a safe (400) refusal, while a caller that
+    wants the more accurate 409 catches this one first."""
+
+
+# The FOR UPDATE row-lock timeouts the last-active-admin guard below uses -- same values as
+# `rag_app.erasure`'s own `REQUEST_LOCK_TIMEOUT`/`REQUEST_STATEMENT_TIMEOUT` and
+# `rag_app.api.admin.admin_erase_user`'s DEC-033 guard: fail fast (503-shaped at the HTTP
+# layer) rather than hang a worker behind a conflicting lock (e.g. a migration on `users`).
+_LAST_ADMIN_LOCK_TIMEOUT = "2s"
+_LAST_ADMIN_STATEMENT_TIMEOUT = "5s"
 
 
 @dataclass(frozen=True)
@@ -119,8 +161,12 @@ def accounts_freeze_creation_id() -> str:
     return "accounts:freeze_creation"
 
 
+# Shared by the builder below and the last-active-admin guard's own prefix check.
+_SUSPEND_USER_PREFIX = "accounts:suspend_user:"
+
+
 def accounts_suspend_user_id(user_id: uuid.UUID | str) -> str:
-    return f"accounts:suspend_user:{user_id}"
+    return f"{_SUSPEND_USER_PREFIX}{user_id}"
 
 
 def accounts_block_ip_id(ip_hmac: str) -> str:
@@ -151,8 +197,21 @@ def rollout_id(feature_id: str) -> str:
 # --- validation (the one gate every write goes through) ------------------------------------
 
 
+def _valid_group_codes(session: Session) -> frozenset[str]:
+    """The full vocabulary a rollout ``groups`` row may reference right now -- the
+    fixed, namespaced role names plus every department ``code`` that currently exists,
+    namespaced the SAME way `rag_app.rollout._user_group_codes` reads a caller's own
+    membership (data-driven, per ``Department``'s own docstring: a future department is a
+    seeded row, never a code change). Queried at WRITE time only (an admin action, not a
+    per-request hot path) so a typo'd or since-deleted department code is refused
+    immediately rather than silently matching nobody forever."""
+    codes = session.scalars(select(Department.code)).all()
+    return _VALID_ROLE_GROUPS | frozenset(f"{DEPARTMENT_GROUP_PREFIX}{code}" for code in codes)
+
+
 def _validate(
     *,
+    session: Session,
     switch_id: str,
     category: str,
     mode: str,
@@ -183,6 +242,12 @@ def _validate(
         if mode == "groups":
             if not groups:
                 raise SwitchValidationError("rollout mode 'groups' needs a non-empty group list")
+            unknown = sorted(set(groups) - _valid_group_codes(session))
+            if unknown:
+                raise SwitchValidationError(
+                    f"rollout mode 'groups' has unknown group(s): {', '.join(unknown)}"
+                    " (must be a role name or an existing department code)"
+                )
         elif groups:
             raise SwitchValidationError("groups is only meaningful for mode='groups'")
         return
@@ -213,6 +278,65 @@ def is_expired(record: SwitchRecord, *, now: dt.datetime | None = None) -> bool:
     return record.expires_at <= (now or dt.datetime.now(dt.UTC))
 
 
+def _lock_live_admin_ids(session: Session) -> list[uuid.UUID]:
+    """Row-locks (``FOR UPDATE``) every live (non-erased) admin account and returns their
+    ids -- the one place both last-active-admin guards below acquire this lock, so two
+    concurrent admin actions targeting the same admin accounts always serialise on it
+    instead of both reading a stale, pre-lock count (two admins racing to suspend/erase each
+    other). ``ORDER BY id`` gives every caller the same lock acquisition order (deadlock
+    insurance against any other query that row-locks several ``users`` rows)."""
+    session.execute(text(f"SET LOCAL lock_timeout = '{_LAST_ADMIN_LOCK_TIMEOUT}'"))
+    session.execute(text(f"SET LOCAL statement_timeout = '{_LAST_ADMIN_STATEMENT_TIMEOUT}'"))
+    return list(
+        session.scalars(
+            select(User.id)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .order_by(User.id)
+            .with_for_update()
+        ).all()
+    )
+
+
+def guard_last_active_admin(session: Session, switch_id: str, mode: str) -> None:
+    """Called from :func:`set_switch` itself (security review 2026-12-22 M2) -- refuses
+    (raises :class:`LastActiveAdminError`) to ENGAGE ``accounts:suspend_user:<id>`` when
+    ``<id>`` is the only remaining live, non-suspended admin. A no-op for every other
+    switch_id/mode (``mode != "on"``, a non-``accounts:suspend_user:`` id, an unknown or
+    non-admin target), so every existing caller of :func:`set_switch` keeps working
+    unchanged -- this is the ONE place the check now lives (previously duplicated, with the
+    same row-lock shape, in ``rag_app.api.admin_switches`` and
+    ``rag_app.accounts.inactivity``)."""
+    if mode != "on" or not switch_id.startswith(_SUSPEND_USER_PREFIX):
+        return
+    try:
+        target_id = uuid.UUID(switch_id[len(_SUSPEND_USER_PREFIX) :])
+    except ValueError:
+        return
+    target = session.get(User, target_id)
+    if target is None or target.role != "admin":
+        return
+    live_admin_ids = _lock_live_admin_ids(session)
+    other_active_admins = [
+        admin_id
+        for admin_id in live_admin_ids
+        if admin_id != target_id and not is_user_suspended(session, admin_id)
+    ]
+    if not other_active_admins:
+        raise LastActiveAdminError("cannot suspend the only remaining active admin account")
+
+
+def guard_last_live_admin(session: Session, target_id: uuid.UUID) -> None:
+    """Shares :func:`_lock_live_admin_ids`'s own ``FOR UPDATE`` lock with the guard above,
+    for ``DELETE /account``'s self-erase path (``rag_app.api.auth.delete_account``, security
+    review 2026-12-22 M2) -- same race-safe count shape as
+    ``rag_app.api.admin.admin_erase_user``'s DEC-033 guard (erasure cares about ANY other
+    live admin row, suspended or not, since a suspended admin can still be reactivated;
+    raises :class:`LastActiveAdminError` when ``target_id`` is the only one left)."""
+    live_admin_ids = _lock_live_admin_ids(session)
+    if target_id in live_admin_ids and len(live_admin_ids) <= 1:
+        raise LastActiveAdminError("cannot erase the only remaining admin account")
+
+
 def set_switch(
     session: Session,
     *,
@@ -226,16 +350,24 @@ def set_switch(
     groups: list[str] | None = None,
 ) -> SwitchRecord:
     """Validates FIRST (raises :class:`SwitchValidationError`/``RolloutValidationError``,
-    never writes a row that fails), then upserts by ``switch_id`` (its own unique
-    constraint). Caller commits and audits (``rag_app.admin_audit.record_admin_action``) in
-    the same transaction -- see this module's own docstring.
+    never writes a row that fails), then the last-active-admin guard (raises
+    :class:`LastActiveAdminError`, also never writes a row that fails it), then upserts by
+    ``switch_id`` (its own unique constraint). Caller commits and audits
+    (``rag_app.admin_audit.record_admin_action``) in the same transaction -- see this
+    module's own docstring.
 
     ``reason`` is sanitised (control/line-break/bidi chars stripped, length capped at
     :data:`_MAX_REASON_LEN`) before it reaches the row -- the admin-typed free text never
     reaches a DB column, a future log line or an audit row unescaped."""
     _validate(
-        switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
+        session=session,
+        switch_id=switch_id,
+        category=category,
+        mode=mode,
+        percentage=percentage,
+        groups=groups,
     )
+    guard_last_active_admin(session, switch_id, mode)
     row = session.scalar(select(Switch).where(Switch.switch_id == switch_id))
     now = dt.datetime.now(dt.UTC)
     if row is None:

@@ -81,6 +81,37 @@ def test_a_lone_greeting_typo_is_now_fast_pathed_too() -> None:
     assert decision.language == "es"
 
 
+def test_a_genuine_third_language_message_still_reaches_the_router_with_the_flag_set() -> None:
+    """A message in neither English nor Spanish gets `unsupported_language=True`, but the
+    router still runs normally -- no short-circuit, a real answer is still attempted. Fails
+    on the old code: the field does not exist / the old short-circuit never called the
+    router at all."""
+    result = RouterOutput(intent="security", language="en", standalone_query="x")
+    chat = _FakeChat(result=result)
+    query = (
+        "Ich spreche gerne über Softwaresicherheit und Datenschutz heute Abend bei uns "
+        "zuhause, denn das Thema interessiert mich wirklich sehr."
+    )
+    decision = understand(chat, query)  # type: ignore[arg-type]
+    assert decision.unsupported_language is True
+    assert decision.intent == "security"
+    assert chat.chat_json_calls == 1  # the router WAS called -- never short-circuited
+
+
+def test_a_short_technical_english_message_never_sets_the_unsupported_flag() -> None:
+    """The single most damaging failure mode: a short/technical EN/ES message must never be
+    flagged as unsupported."""
+    result = RouterOutput(intent="security", language="en", standalone_query="x")
+    chat = _FakeChat(result=result)
+    decision = understand(chat, "CVE-2024-1234")  # type: ignore[arg-type]
+    assert decision.unsupported_language is False
+
+
+def test_a_plain_english_message_never_sets_the_unsupported_flag() -> None:
+    decision = understand(_FakeChat(), "hola")  # type: ignore[arg-type]
+    assert decision.unsupported_language is False
+
+
 def test_a_typo_word_inside_a_sentence_still_reaches_the_router() -> None:
     """The lone-word scope of change 1 does not widen to a sentence -- a security question
     with a typo'd greeting word embedded still goes through the real router, same as before.
@@ -122,6 +153,33 @@ def test_an_identity_question_short_circuits_with_zero_llm_calls() -> None:
     assert decision.router_latency_s is None
     assert chat.chat_json_calls == 0
     assert chat.chat_calls == 0
+
+
+def test_an_identity_question_never_sets_the_unsupported_flag_in_practice() -> None:
+    """A real identity/capability/privacy question is a short, fixed EN/ES phrase (see
+    ``assistant.identity``'s own fullmatch-over-a-short-vocabulary contract) -- it can never
+    also carry enough non-Latin-script letters or distinctive other-language function words
+    to trip ``classify_language``'s own "unsupported" bar, so this flag is always False here
+    in practice."""
+    decision = understand(_FakeChat(), "Who are you?")  # type: ignore[arg-type]
+    assert decision.unsupported_language is False
+
+
+def test_the_identity_short_circuit_still_threads_the_unsupported_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wiring check: the identity/capability/privacy short-circuit branch must set
+    ``Understanding.unsupported_language`` from the SAME ``classify_language(query)`` call
+    as the other two return paths, not silently default it to False -- forced here with a
+    stubbed ``classify_language`` since no real query can hit both conditions at once (see
+    the test above)."""
+    import rag_app.assistant.core as core_module
+
+    monkeypatch.setattr(core_module, "classify_language", lambda _query: "unsupported")
+    decision = understand(_FakeChat(), "Who are you?")  # type: ignore[arg-type]
+    assert decision.intent == "chitchat"
+    assert decision.used_fast_path is True
+    assert decision.unsupported_language is True
 
 
 def test_a_capability_question_short_circuits_in_spanish_too() -> None:

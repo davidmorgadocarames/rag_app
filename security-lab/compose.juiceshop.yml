@@ -18,6 +18,10 @@ networks:
 services:
   juiceshop:
     image: ${JUICESHOP_IMAGE:-bkimminich/juice-shop:latest}
+    # Explicit name matching the `juice-?shop*` allow-list pattern
+    # (scripts/attack/lib/common.sh) -- a tool container joined to this project's own network
+    # resolves this name directly, same reasoning as compose.attack.yml's backend/frontend.
+    container_name: juice-shop
     networks: [secrag_attack_juiceshop_net]
     ports:
       - "127.0.0.1:${JUICESHOP_PORT:-13001}:3000"
