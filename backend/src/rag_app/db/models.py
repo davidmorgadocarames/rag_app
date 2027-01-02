@@ -523,7 +523,7 @@ class Switch(Base):
     row" shape as ``AdminAction.admin_user_id``/``SignupInvite.created_by`` -- see the
     ``switches`` entry added to ``rag_app.erasure.PURGE_STEPS``.
 
-    ``deactivation_kind`` (0026, reason-spoof fix): ``NULL`` for every switch except one an
+    ``deactivation_kind`` (0028, reason-spoof fix): ``NULL`` for every switch except one an
     automatic cycle itself engaged -- ``rag_app.accounts.inactivity``'s hourly inactivity
     sweep sets it to ``"inactivity"`` on its own ``accounts:suspend_user:<id>`` write; no
     HTTP request body exposes this field, so a human admin action can never set it, no

@@ -358,13 +358,26 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     0024 also edited ``db/models.py`` in its own add-commit and sorts after 0021 by file name,
     so it is found first by the newest-first walk. The "previous image" now predates
     ``Department`` but keeps every earlier addition (``RequestLog``, ``DataExport``,
-    ``Switch``), same "slides forward" pattern as every earlier note above."""
+    ``Switch``), same "slides forward" pattern as every earlier note above.
+
+    Slides forward again, and this time BOTH of the two newest model-touching migrations only
+    add COLUMNS to an already-existing class, never a brand-new one: the newest adds
+    ``deactivation_kind`` to the existing ``Switch`` class, the second-newest adds
+    ``hidden_text``/``hidden_text_reasons`` to the existing ``Chunk`` class. Every class
+    checked below (``Switch``, ``DataExport``, ``RequestLog``, ``Department``) now predates
+    the window and is present on the previous image -- what is genuinely absent is those two
+    specific COLUMNS, not a class, so the proof moves from ``hasattr(old, <class>)`` to
+    checking the relevant table's own column names."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
     assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    assert not hasattr(old, "Department")
+    assert hasattr(old, "Department")
+    switch_columns = {c.name for c in old.Switch.__table__.columns}
+    assert "deactivation_kind" not in switch_columns
+    chunk_columns = {c.name for c in old.Chunk.__table__.columns}
+    assert "hidden_text" not in chunk_columns
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
