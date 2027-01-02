@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from rag_app import __version__, audit, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
@@ -138,37 +140,94 @@ def _add_ip_block_enforcement(app: FastAPI) -> None:
         return await call_next(request)
 
 
-def _add_security_headers(app: FastAPI) -> None:
-    """T12.2.4 (E6): the same handful of headers on every API response, never only on the
-    "interesting" routes -- a response that never reaches this middleware does not exist
-    (FastAPI/Starlette run ``http`` middleware around every route, including 404s).
+# A JSON API never renders a document a browser should run anything in: nothing may load,
+# nothing may frame it, no <base>/<form> can be injected into it. `frame-ancestors` is the
+# modern replacement for X-Frame-Options (same effect); `default-src` does not cover
+# `base-uri`/`form-action`/`frame-ancestors`, hence the explicit ones.
+API_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+# FastAPI's own interactive docs pages (only mounted with ENV=dev) load Swagger UI / ReDoc
+# from a CDN and run an inline bootstrap script -- the strict policy above would blank them,
+# so those few paths keep only the anti-framing directive.
+DOCS_CSP = "frame-ancestors 'none'"
+_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 
-    ``frame-ancestors 'none'`` is carried in a ``Content-Security-Policy`` header rather
-    than the legacy ``X-Frame-Options`` (same effect, the modern directive): this API is
-    never meant to render inside a frame, on any origin including its own. ``Cache-Control:
-    no-store`` on every response is deliberately broad ("where sensible" = everywhere on an
-    authenticated JSON API that only ever returns session-specific or already up-to-date
-    data -- nothing here benefits from a shared/browser cache)."""
+# The values match the frontend's static headers (frontend/lib/securityHeaders.mjs) on
+# purpose: the BFF forwards these backend headers to the browser on every /api/... response,
+# and two different values for one header name would be ambiguous (a test pins the parity).
+# HSTS is sent unconditionally: a browser ignores it on a plain-HTTP response (RFC 6797
+# section 8.1), so it only takes effect when TLS terminates in front of this API -- no
+# setting is needed to make it safe locally. No `preload`, same reason as the frontend.
+# Cache-Control: no-store everywhere -- an authenticated JSON API returns only
+# session-specific or already up-to-date data, nothing benefits from a cache.
+_STATIC_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Strict-Transport-Security", "max-age=63072000; includeSubDomains"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ("Cache-Control", "no-store"),
+)
 
-    @app.middleware("http")
-    async def security_headers(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
-        response.headers["Cache-Control"] = "no-store"
-        return response
+
+def security_headers_for(path: str, *, docs_enabled: bool) -> list[tuple[str, str]]:
+    """The exact header set every response on ``path`` carries."""
+    csp = DOCS_CSP if docs_enabled and path in _DOCS_PATHS else API_CSP
+    return [*_STATIC_SECURITY_HEADERS, ("Content-Security-Policy", csp)]
+
+
+class SecurityHeadersMiddleware:
+    """The same security headers on every API response, never only on the "interesting"
+    routes. Pure ASGI (it rewrites ``http.response.start``), added as the OUTERMOST user
+    middleware so a response produced by another middleware -- the body-size cap's 413 /
+    silent 204, the IP block's 403 -- carries them too, not only a routed one. It never
+    reads the request body, so the body cap's "nothing reads the body first" guarantee holds.
+
+    Each header is SET (replacing any value a route already put there, e.g. a streaming
+    route's ``Cache-Control: no-cache``), never appended: exactly one value per name.
+
+    An unhandled exception's 500 is produced by Starlette's ``ServerErrorMiddleware``, which
+    sits OUTSIDE every user middleware -- ``_add_unexpected_error_handler`` below covers that
+    one."""
+
+    def __init__(self, app: ASGIApp, *, docs_enabled: bool = False) -> None:
+        self.app = app
+        self.docs_enabled = docs_enabled
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers_to_set = security_headers_for(scope["path"], docs_enabled=self.docs_enabled)
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                for name, value in headers_to_set:
+                    headers[name] = value
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _add_security_headers(app: FastAPI, *, docs_enabled: bool) -> None:
+    """Adds the middleware half only -- every response that reaches it gets the same
+    headers. The unhandled-exception 500, produced by Starlette's ``ServerErrorMiddleware``
+    OUTSIDE every user middleware, never reaches this one; ``_add_unexpected_error_handler``
+    below carries the same header set on that path instead. Must be the LAST middleware
+    added to ``app`` (outermost of the three user middlewares)."""
+    app.add_middleware(SecurityHeadersMiddleware, docs_enabled=docs_enabled)
 
 
 def _add_unexpected_error_handler(app: FastAPI) -> None:
     """T15.24.5 (V16.3.4, Repudiation): an otherwise-unhandled exception writes
     ``audit.EVENT_UNEXPECTED_ERROR`` (route + exception CLASS NAME, never ``str(exc)`` --
-    which could echo back whatever triggered it) and increments a counter, before returning
-    the SAME generic 500 the app already returned with no handler at all
+    which could echo back whatever triggered it) and increments a counter, then returns the
+    same generic 500 ``ServerErrorMiddleware`` would have sent with no handler at all
     (``starlette.middleware.errors.ServerErrorMiddleware.error_response`` -- confirmed by
-    reading that source: ``PlainTextResponse("Internal Server Error", status_code=500)``).
+    reading that source: ``PlainTextResponse("Internal Server Error", status_code=500)``),
+    but with the same security headers every other response carries -- this is the one
+    response Starlette builds OUTSIDE every user middleware, so ``SecurityHeadersMiddleware``
+    above never sees it on its own.
 
     Registering a handler for the bare ``Exception`` class wires it into Starlette's
     OUTERMOST ``ServerErrorMiddleware`` (handlers for ``HTTPException``/any other SPECIFIC
@@ -177,8 +236,8 @@ def _add_unexpected_error_handler(app: FastAPI) -> None:
     handled there and NEVER reaches this function; see ``test_unexpected_error.py``'s
     negative control. ``ServerErrorMiddleware`` re-raises the exception after sending the
     response either way, so Uvicorn's own error logging and a test client's
-    ``raise_server_exceptions`` are unaffected -- this only ADDS the audit/metric side
-    effect, the client-visible outcome is unchanged."""
+    ``raise_server_exceptions`` are unaffected -- this only ADDS the audit/metric/header side
+    effects, the client-visible status/body is unchanged."""
 
     @app.exception_handler(Exception)
     async def unexpected_error_handler(request: Request, exc: Exception) -> Response:
@@ -197,7 +256,12 @@ def _add_unexpected_error_handler(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001 - the audit write must never mask the real 500
             logger.warning("failed to record EVENT_UNEXPECTED_ERROR", exc_info=True)
         metrics.UNEXPECTED_ERROR_TOTAL.inc()
-        return PlainTextResponse("Internal Server Error", status_code=500)
+        docs_enabled = bool(getattr(request.app.state, "docs_enabled", False))
+        return PlainTextResponse(
+            "Internal Server Error",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=dict(security_headers_for(request.url.path, docs_enabled=docs_enabled)),
+        )
 
 
 def create_app(*, preview_all: bool = False) -> FastAPI:
@@ -231,23 +295,26 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.preview_all = preview_all
-    # DEBT-104: registered BEFORE `_add_security_headers` so it ends up the INNER of the two
+    app.state.docs_enabled = docs_enabled
+    # Registered BEFORE the security-headers middleware so it ends up INSIDE it
     # (see `_add_ip_block_enforcement`'s own docstring) -- a blocked response still gets the
     # same security headers every other response does.
     _add_ip_block_enforcement(app)
-    _add_security_headers(app)
-    # T15.24.5: a genuinely unhandled exception still writes an audit event -- see
-    # `_add_unexpected_error_handler`'s own docstring for why this is independent of the two
-    # middlewares above (Starlette's ServerErrorMiddleware, not the `http` middleware stack).
-    _add_unexpected_error_handler(app)
-    # FE-M1 (bugs-now, 2026-12-23): added LAST, so it ends up the OUTERMOST middleware --
-    # a too-large body is rejected before the IP-block check, the security headers wrapper,
-    # or any route/background task ever sees it. Pure ASGI, added via `add_middleware`
-    # (Starlette inserts at the front of its own list, so the last one added wins the
-    # outermost slot -- same rule `_add_ip_block_enforcement`'s docstring explains). Unrelated
-    # to `_add_unexpected_error_handler` above (a Starlette exception-handler registration, not
-    # a middleware), so the two calls' relative order does not matter to each other.
+    # Added LAST of these two, so it ends up the OUTER of the first two -- a too-large body
+    # is rejected before the IP-block check or any route/background task ever sees it. Pure
+    # ASGI, added via `add_middleware` (Starlette inserts at the front of its own list, so
+    # the last one added wins the outermost slot -- same rule `_add_ip_block_enforcement`'s
+    # docstring explains).
     app.add_middleware(BodyLimitMiddleware)
+    # Added LAST of all three = outermost: it only rewrites the response start, never reads
+    # the body, so the body cap above still runs before anything reads the body -- and its
+    # 413/204, and the IP block's 403, carry the security headers too.
+    _add_security_headers(app, docs_enabled=docs_enabled)
+    # A genuinely unhandled exception still writes an audit event and carries the same
+    # security headers -- independent of the three middlewares above (Starlette's
+    # ServerErrorMiddleware, not the `http` middleware stack), so call order here does not
+    # matter relative to them.
+    _add_unexpected_error_handler(app)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).

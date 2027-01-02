@@ -28,9 +28,48 @@ test("buildCsp embeds the nonce in script-src with strict-dynamic, never unsafe-
   assert.doesNotMatch(csp.split(";").find((d) => d.includes("script-src")) ?? "", /unsafe-inline/);
 });
 
-test("buildCsp allows unsafe-inline only on style-src (E4, Next's own CSS-in-JS)", () => {
+function directive(csp: string, name: string): string | undefined {
+  return csp
+    .split(";")
+    .map((d) => d.trim())
+    .find((d) => d.split(" ")[0] === name);
+}
+
+test("buildCsp requires the nonce for <style> elements, never unsafe-inline", () => {
+  const csp = buildCsp("abc123==");
+  for (const name of ["style-src", "style-src-elem"]) {
+    assert.equal(directive(csp, name), `${name} 'self' 'nonce-abc123=='`, name);
+  }
+});
+
+test("buildCsp allows unsafe-inline ONLY on style attributes", () => {
   const csp = buildCsp("n");
-  assert.match(csp, /style-src 'self' 'unsafe-inline'/);
+  assert.equal(directive(csp, "style-src-attr"), "style-src-attr 'unsafe-inline'");
+  const withUnsafeInline = csp
+    .split(";")
+    .map((d) => d.trim())
+    .filter((d) => d.includes("'unsafe-inline'"));
+  assert.deepEqual(withUnsafeInline, ["style-src-attr 'unsafe-inline'"]);
+});
+
+test("buildCsp sets base-uri 'none' and object-src 'none'", () => {
+  const csp = buildCsp("n");
+  assert.equal(directive(csp, "base-uri"), "base-uri 'none'");
+  assert.equal(directive(csp, "object-src"), "object-src 'none'");
+});
+
+test("buildCsp never repeats a directive", () => {
+  const names = buildCsp("n")
+    .split(";")
+    .map((d) => d.trim().split(" ")[0]);
+  assert.equal(new Set(names).size, names.length);
+});
+
+test("buildCsp uses the given nonce everywhere a nonce appears", () => {
+  const csp = buildCsp("one-nonce");
+  const nonces = [...csp.matchAll(/'nonce-([^']+)'/g)].map((m) => m[1]);
+  assert.equal(nonces.length, 3);
+  assert.ok(nonces.every((n) => n === "one-nonce"));
 });
 
 test("buildCsp sets frame-ancestors 'none' and both reporting directives", () => {
