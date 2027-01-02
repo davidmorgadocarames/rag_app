@@ -282,6 +282,7 @@ jobs:
           GH_EVENT_NAME: ${{ github.event_name }}
           GH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GH_BEFORE_SHA: ${{ github.event.before }}
+          GH_SHA: ${{ github.sha }}
         run: |
           if [ "$GH_EVENT_NAME" = "pull_request" ]; then
             base="$GH_BASE_SHA"
@@ -290,7 +291,7 @@ jobs:
           fi
           changed=true
           if [ -n "$base" ] && git cat-file -e "$base" 2>/dev/null; then
-            if git diff --quiet "$base" "${{ github.sha }}" -- \
+            if git diff --quiet "$base" "$GH_SHA" -- \
                 deploy/k8s/sandbox/image backend/src/rag_app/codefix/sandbox_service.py; then
               changed=false
             fi
