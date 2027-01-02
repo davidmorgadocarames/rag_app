@@ -76,11 +76,12 @@ def test_coverage_numbers_match_what_the_report_quotes() -> None:
     cache-A added "rag-answer-cache" (dormant, no UI/route yet -- no e2e either). A later fix
     added five more entries for previously-untracked features, none with e2e coverage of
     their own yet. A still later fix added one more entry ("sso", dormant, no e2e of its own
-    yet either)."""
+    yet either). A further update added one more dormant entry ("jobs"), also with no e2e
+    coverage of its own yet."""
     total = len(REGISTRY)
     without_e2e = len([entry for entry in REGISTRY if not FEATURE_DOCS[entry.id].e2e])
-    assert total == 48
-    assert without_e2e == 31
+    assert total == 49
+    assert without_e2e == 32
 
 
 def test_generate_feature_map_is_deterministic() -> None:

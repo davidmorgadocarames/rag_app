@@ -349,6 +349,21 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM doc_token_buckets WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM doc_token_buckets WHERE user_id = :uid",
     ),
+    # jobs (0027, T17.2.1, block 17-D1, dormant/X13): a real, direct FK to users.id, same
+    # "still explicit, defence in depth with ON DELETE CASCADE" shape as doc_token_buckets'
+    # own 0023 step -- a job (queue state + its encrypted payload) is disposable operational
+    # state, never a security record, deleted outright, leaf-first, before users.
+    PurgeStep(
+        name="jobs",
+        table="jobs",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM jobs WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM jobs WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM jobs WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM jobs WHERE user_id = :uid",
+    ),
     # user_departments (0024, T21.1.1, block 21-B): a real, direct FK to users.id, same
     # "still explicit, defence in depth with ON DELETE CASCADE" shape as data_exports/
     # doc_token_buckets above -- membership rows are disposable once the account is gone,

@@ -608,6 +608,50 @@ def test_a_concurrent_identical_assignment_is_a_409_not_a_500(api_env: Engine) -
     assert out["response"].status_code == 409, out["response"].text
 
 
+def test_a_concurrent_identical_assignment_is_still_a_409_when_the_audit_writer_flushes(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic regression for the same race as the test above, under a condition the
+    CI flake traced back to: a write helper the route calls AFTER adding its own row (here,
+    the audit writer) may itself flush the session for unrelated bookkeeping -- e.g. one
+    maintaining a running tally that must read its own latest row first. If that flush runs
+    BEFORE the route's own explicit, protected flush, it is the one that hits this table's
+    unique key first, unprotected, and the race escapes as an unhandled 500 instead of a
+    409. No timing/load dependency needed to see it: a fake audit writer that flushes
+    reproduces it every time, which is also why this test never needs retries to be
+    reliable."""
+    real_record_event = audit.record_event
+
+    def flushes_before_recording(session: Session, event_type: str, **kwargs: Any) -> None:
+        session.flush()
+        real_record_event(session, event_type, **kwargs)
+
+    monkeypatch.setattr(audit, "record_event", flushes_before_recording)
+    client = _client()
+    headers = _admin_headers(api_env)
+    target_id = _make_live_user(api_env)
+    dept_id = _department_id(api_env, "software")
+    with api_env.connect() as racer:
+        tx = racer.begin()
+        racer.execute(
+            text("INSERT INTO user_departments (user_id, department_id) VALUES (:u, :d)"),
+            {"u": target_id, "d": dept_id},
+        )
+        racer_pid = racer.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        worker, out = _in_thread(
+            lambda: client.post(
+                f"/admin/users/{target_id}/departments",
+                json={"department_id": dept_id},
+                headers=headers,
+            )
+        )
+        _wait_until_blocked_by(api_env, racer_pid, worker)
+        tx.commit()
+    worker.join(30)
+    assert "error" not in out, out.get("error")
+    assert out["response"].status_code == 409, out["response"].text
+
+
 def test_a_concurrent_second_approval_is_a_409_not_a_500(api_env: Engine) -> None:
     client = _client()
     requester = _admin_headers(api_env)

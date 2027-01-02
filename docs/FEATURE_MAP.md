@@ -543,6 +543,22 @@
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase17_docgen_bucket.md`
 
+### Jobs
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `jobs` | Generic async job queue + worker (queue, SSE progress, cancel) | 17 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `POST /jobs` registered | — | read-only |
+
+**`jobs`** -- Generic async job queue + worker (queue, SSE progress, cancel)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `16b-P`
+- Prerequisites: auth; owns the job (every {job_id} route 404s for another user's job)
+- User steps: POST /jobs to enqueue; GET /jobs/{job_id} to poll status; GET /jobs/{job_id}/events for SSE progress; POST /jobs/{job_id}/cancel to cancel
+- Observable result: unit/API tests pass; a plain 404 on all four routes outside preview-all
+- Key source files: `backend/src/rag_app/jobs/queue.py`, `backend/src/rag_app/jobs/worker.py`, `backend/src/rag_app/api/features/jobs.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase17_jobs.md`
+
 ### Data
 
 | id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
@@ -622,6 +638,7 @@
 - `streaming-v2` -- Streaming v2 (durable chat-turn tasks, SSE replay + stop)
 - `models-catalog` -- Model catalogue + per-conversation model choice
 - `docgen-bucket` -- Document-generation token bucket (admin-editable, web + MCP)
+- `jobs` -- Generic async job queue + worker (queue, SSE progress, cancel)
 - `data-export` -- GDPR/UK GDPR "export my data" (ZIP, one-use download link)
 - `inactive-accounts` -- Inactive-account lifecycle (warn / deactivate / crypto-erase)
 - `sso` -- Optional generic OIDC SSO (group -> department mapping, break-glass admin)

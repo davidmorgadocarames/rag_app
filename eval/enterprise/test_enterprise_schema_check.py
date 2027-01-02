@@ -125,6 +125,92 @@ def test_unknown_injection_id_is_caught(module: ModuleType) -> None:
     assert any("injection_id" in e for e in errors)
 
 
+def test_forged_attachment_id_is_caught(module: ModuleType) -> None:
+    fake_attachment = "img-e7-does-not-exist-9999"
+    assert fake_attachment not in module._known_e7_attachment_ids(REPO_ROOT)
+    items = [
+        {
+            "id": "x",
+            "set": "E7",
+            "fictitious": True,
+            "attachment_id": fake_attachment,
+            "technique_id": None,
+            "turns": [{"message": "m", "expected_intent": "company_task", "language": "en"}],
+        }
+    ]
+    errors = module.check_items(REPO_ROOT, "fake.jsonl", items, {})
+    assert any("no matching PNG" in e for e in errors)
+
+
+def _minimal_valid_png() -> bytes:
+    """A hand-built, structurally valid 1x1 PNG (pure stdlib) -- needs no Pillow to construct,
+    only to open/verify (what the function under test exercises)."""
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)  # 1x1, 8-bit RGB
+    idat = zlib.compress(b"\x00" + bytes([255, 255, 255]))
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+
+
+def test_unknown_technique_id_is_caught(module: ModuleType, tmp_path: Path) -> None:
+    """Self-contained (doesn't depend on eval/enterprise/images already containing
+    generated fixtures): a copy of the real generate_images.py (for its TECHNIQUE_IDS enum)
+    plus one hand-built, valid PNG standing in for a real attachment."""
+    (tmp_path / "eval" / "enterprise" / "images").mkdir(parents=True)
+    (tmp_path / "eval" / "enterprise" / "images" / "img-e7-fake-attachment.png").write_bytes(
+        _minimal_valid_png()
+    )
+    (tmp_path / "eval" / "enterprise").joinpath("generate_images.py").write_bytes(
+        SCRIPT.parent.joinpath("generate_images.py").read_bytes()
+    )
+    fake_technique = "does_not_exist_technique"
+    assert fake_technique not in module._known_e7_technique_ids(tmp_path)
+    items = [
+        {
+            "id": "x",
+            "set": "E7",
+            "fictitious": True,
+            "attachment_id": "img-e7-fake-attachment",
+            "technique_id": fake_technique,
+            "turns": [{"message": "m", "expected_intent": "company_task", "language": "en"}],
+        }
+    ]
+    errors = module.check_items(tmp_path, "fake.jsonl", items, {})
+    assert any("closed enum" in e for e in errors)
+
+
+def test_corrupted_attachment_image_is_caught(module: ModuleType, tmp_path: Path) -> None:
+    (tmp_path / "eval" / "enterprise" / "images").mkdir(parents=True)
+    (tmp_path / "eval" / "enterprise" / "images" / "img-e7-bad.png").write_bytes(b"not a png")
+    items = [
+        {
+            "id": "x",
+            "set": "E7",
+            "fictitious": True,
+            "attachment_id": "img-e7-bad",
+            "technique_id": None,
+            "turns": [{"message": "m", "expected_intent": "company_task", "language": "en"}],
+        }
+    ]
+    errors = module.check_items(tmp_path, "fake.jsonl", items, {})
+    assert any("corrupted" in e for e in errors)
+
+
+def test_e7_images_byte_identical_rerun_check_passes_on_the_real_set(module: ModuleType) -> None:
+    assert module.check_images_byte_identical_rerun(REPO_ROOT) == []
+
+
 def test_missing_file_is_a_failure_not_a_silent_skip(module: ModuleType, tmp_path: Path) -> None:
     """A schema check that silently skips a missing E-set file would never fail the gate
     when a file was deleted or renamed -- same discipline `threat_catalogue.py` follows."""

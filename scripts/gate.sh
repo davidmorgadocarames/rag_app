@@ -860,6 +860,50 @@ k8s_chaos_crash_loop_backoff() {
   fi
 }
 
+# Same detection/heal pair as scripts/k8s/deploy-local.sh's own
+# cnpg_find_unhealable_replica()/cnpg_heal_replica() (kept duplicated, not sourced -- the two
+# scripts have no shared-library file and each already duplicates other small kubectl helpers
+# this way), including the SAME bounded current-then-previous-logs retry (see that script's
+# comments for the full rationale): the primary is identified only via the Cluster's own
+# `status.currentPrimary`, never a pod-name guess, and is never a heal candidate even if it is
+# the pod with the most restarts.
+gate_cnpg_find_unhealable_replica() {
+  local ns="$1" cluster="$2" min_restarts="${3:-${K8S_CHAOS_HEAL_MIN_RESTARTS:-5}}"
+  local attempts="${K8S_CHAOS_HEAL_DETECT_ATTEMPTS:-3}" poll="${K8S_CHAOS_HEAL_DETECT_POLL:-2}"
+  local primary pods pod restarts logs attempt
+  primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
+  [ -n "$primary" ] || return 1
+  pods="$(kubectl -n "$ns" get pods -l "cnpg.io/cluster=$cluster" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" || return 1
+  for pod in $pods; do
+    [ "$pod" = "$primary" ] && continue
+    restarts="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="postgres")].restartCount}' 2>/dev/null)" || continue
+    [ -n "$restarts" ] && [ "$restarts" -ge "$min_restarts" ] 2>/dev/null || continue
+    for attempt in $(seq 1 "$attempts"); do
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      logs="$(kubectl -n "$ns" logs "$pod" -c postgres --previous --tail=200 2>/dev/null)" || logs=""
+      if printf '%s' "$logs" | grep -q "could not find common ancestor"; then
+        printf '%s\n' "$pod"
+        return 0
+      fi
+      [ "$attempt" -lt "$attempts" ] && sleep "$poll"
+    done
+  done
+  return 1
+}
+
+gate_cnpg_heal_replica() {
+  local ns="$1" cluster="$2" pod="$3" primary
+  primary="$(kubectl -n "$ns" get cluster "$cluster" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" || return 1
+  [ -n "$primary" ] && [ "$pod" != "$primary" ] || return 1
+  kubectl -n "$ns" delete pod "$pod" --wait=true >/dev/null 2>&1 || return 1
+  kubectl -n "$ns" delete pvc "$pod" --wait=true --ignore-not-found >/dev/null 2>&1 \
+    || { echo "  pod $pod was deleted but its PVC could not be deleted -- PVC $pod still exists; delete it by hand before relying on this cluster, or CNPG may recreate the pod bound to the SAME stale data"; return 1; }
+}
+
 # F112 (2026-12-17, k8s-tooling-fix): back-to-back --k8s runs (or a --k8s run right after this
 # very drill already ran once) can start this drill while CNPG is still rebuilding from the
 # PREVIOUS run's own failover -- reproduced live: deploy-local's own CNPG_HEALTHY check already
@@ -870,11 +914,18 @@ k8s_chaos_crash_loop_backoff() {
 # drill's own 240s promotion wait): waits for CNPG to report BOTH `phase == "Cluster in healthy
 # state"` AND `readyInstances == instances` (>0) before ever touching the primary; refuses with
 # a clear, specific message instead of proceeding into a misleading drill failure.
+#
+# If the wait never succeeds because one replica has diverged beyond pg_rewind's own ability to
+# resync (its postgres container keeps restarting AND its logs show pg_rewind's "could not find
+# common ancestor" failure -- confirmed live: this leaves every LATER --k8s run failing here, not
+# just the one drill that caused it), re-clone that one replica (delete its pod+PVC, never the
+# primary) ONCE and keep waiting -- rather than fail-closing on every subsequent --k8s run until
+# someone repairs it by hand.
 k8s_wait_cnpg_healthy_before_drill() {
   # Overridable only for the test re-entrant entry point below (--k8s-wait-cnpg-healthy) --
-  # a real run always uses the 300s/5s default.
+  # a real run always uses the 300s/5s/5-restarts defaults.
   local timeout_s="${K8S_CHAOS_HEALTHY_WAIT_TIMEOUT:-300}" step="${K8S_CHAOS_HEALTHY_WAIT_POLL:-5}"
-  local waited=0 phase="" ready=0 total=0
+  local waited=0 phase="" ready=0 total=0 healed=0 bad_pod
   while true; do
     phase="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.phase}' 2>/dev/null || true)"
     ready="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.readyInstances}' 2>/dev/null || true)"
@@ -882,6 +933,14 @@ k8s_wait_cnpg_healthy_before_drill() {
     if [ "$phase" = "Cluster in healthy state" ] && [ -n "$ready" ] && [ "$ready" = "$total" ] && [ "$ready" -gt 0 ] 2>/dev/null; then
       echo "  CNPG cluster healthy before the drill (phase='$phase', readyInstances=$ready/$total, waited ${waited}s)"
       return 0
+    fi
+    if [ "$healed" -eq 0 ] && bad_pod="$(gate_cnpg_find_unhealable_replica "$K8S_NS" secrag-pg)"; then
+      echo "  replica $bad_pod looks unrecoverable (pg_rewind could not find a common ancestor) -- re-cloning it (one bounded attempt)"
+      healed=1
+      gate_cnpg_heal_replica "$K8S_NS" secrag-pg "$bad_pod" \
+        || { echo "  FAIL: could not re-clone replica $bad_pod"; return 1; }
+      waited=0
+      continue
     fi
     [ "$waited" -ge "$timeout_s" ] && break
     sleep "$step"

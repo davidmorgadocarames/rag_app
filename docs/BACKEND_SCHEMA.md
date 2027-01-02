@@ -544,15 +544,46 @@ request is pending — same discipline as 0006's role-downgrade refusal: once th
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
 
-## 17. Migration 0027_sso_group_map (optional generic OIDC SSO, dormant/X13) — written
-against `next`'s head at the time this block started (0024_departments); renumbered onto
-the migration already at `next`'s actual head at this merge, since another migration landed
-a sibling head with the same file number first
+## 17. Migration 0028_jobs (block 17-D1, T17.2.1-3) — dormant (X13); written against
+`next`'s head at the time this block started (0023_doc_token_buckets); number/`down_revision`
+renumbered onto `next`'s actual head during update-merge rounds, most recently onto
+`0027_audit_event_dedup`
 
 | Table | Columns (type; nullable = null) | Notes |
 |---|---|---|
-| `sso_group_department_map` (0027) | `id` uuid PK default `gen_random_uuid()` · `group_value` text UNIQUE · `department_id` uuid → `departments` (CASCADE) · `created_at` timestamptz default `now()` | Admin-managed: one row per IdP group claim value, resolving it to a department. The claim NAME itself (default `groups`) is a setting (`sso_group_claim`), not stored here. A group value with no row here falls back to the placeholder `demo` department — never an error, never a default role with access. |
-| `sso_identities` (0027) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid UNIQUE → `users` (CASCADE) · `issuer` text · `subject` text · `department_id` uuid NULL → `departments` (SET NULL) · `created_at` timestamptz default `now()` · UNIQUE `(issuer, subject)` | The stable IdP identity → local account link (`(issuer, subject)` is the OIDC-correct identity key — `sub` alone is only unique WITHIN one issuer, RFC 7519); a SEPARATE table rather than a column on `users` (keeps SSO entirely additive to one of the hottest, most-edited tables). `department_id` is the ONE department SSO itself most recently granted this account, re-resolved on every login — a group removed at the IdP removes the department here too. |
+| `jobs` (0028) | `id` uuid PK · `user_id` uuid NOT NULL → `users` (CASCADE) · `kind` text · `status` text default `'queued'` CHECK (`queued`/`starting`/`running`/`done`/`failed`/`cancelled`) · `payload` bytea · `v` smallint default `1` · `cancel_requested` boolean default `false` · `lease_owner` text null · `lease_expires_at` timestamptz null · `attempts` int default `0` · `next_run_at` timestamptz null · `progress` smallint default `0` CHECK (0-100) · `revision` int default `0` · `error` text null · `created_at`/`updated_at` timestamptz default `now()` | One generic, cross-process job queue (DEC-085) — the SAME mechanism every later producer (16b-roles-be's `chat_generation`, a future doc-gen/tex-sandbox job) enqueues through, instead of each inventing its own. A worker claims the OLDEST eligible row with `FOR UPDATE SKIP LOCKED` (`rag_app.jobs.queue.claim_next`) — a fresh `queued` row or a `starting`/`running` row whose lease already expired (same "staleness decided only by the row's own `lease_expires_at`" contract as `stream_tasks`, DA-15-stream-be-fix-1); `pg_notify('jobs_queue', ...)` on enqueue wakes an idle worker (`rag_app.jobs.worker.listen_for_wakeup`'s `LISTEN jobs_queue`) instead of only polling. `payload` is Fernet-encrypted with the owning user's data key (same scheme as `messages.content_encrypted`). `revision` increments on every status/progress change and is the SSE `id:` line (`rag_app.api.features.jobs`) — a coarser, "current state only" `Last-Event-ID` contract than `stream_events`' full per-`seq` replay log on purpose; 17-D3's own T17.2.7 adds a genuine resumable per-job event table for job OUTPUT later. See `docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries. |
+
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `doc_token_buckets`'s own step), right before `users`.
+
+**Grants (0028).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0023's `doc_token_buckets`) — the app/worker only ever insert/update a job
+row, never delete one; the X3 purge step is the only deleter. `secrag_purger` gets `SELECT,
+DELETE, UPDATE (user_id)` — same triple as `doc_token_buckets`'s own 0023 grant. `secrag_backup`
+needs nothing new. 0028 checks that `secrag_purger` exists first (same existence-check
+precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.jobs`'s router is registered `stage="dormant"` —
+none of `POST /jobs`, `GET /jobs/{job_id}`, `GET /jobs/{job_id}/events` or
+`POST /jobs/{job_id}/cancel` exists in the normal (prod) shape; no worker process is wired
+into any deployment target yet either (16b-roles-k8s's own scope). See
+`docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a job row is reproducible
+operational state (worst case, an in-flight job is lost on a restore and the caller
+resubmits it), never data that must outlive the table (same reasoning as 0023's
+`doc_token_buckets`).
+
+## 18. Migration 0029_sso_group_map (optional generic OIDC SSO, dormant/X13) — written
+against `next`'s head at the time this block started (0024_departments); renumbered onto
+`next`'s actual head at this merge (0028_jobs), since two other migrations (`0027_audit_event_dedup`,
+`0028_jobs`) landed ahead of it in the meantime
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `sso_group_department_map` (0029) | `id` uuid PK default `gen_random_uuid()` · `group_value` text UNIQUE · `department_id` uuid → `departments` (CASCADE) · `created_at` timestamptz default `now()` | Admin-managed: one row per IdP group claim value, resolving it to a department. The claim NAME itself (default `groups`) is a setting (`sso_group_claim`), not stored here. A group value with no row here falls back to the placeholder `demo` department — never an error, never a default role with access. |
+| `sso_identities` (0029) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid UNIQUE → `users` (CASCADE) · `issuer` text · `subject` text · `department_id` uuid NULL → `departments` (SET NULL) · `created_at` timestamptz default `now()` · UNIQUE `(issuer, subject)` | The stable IdP identity → local account link (`(issuer, subject)` is the OIDC-correct identity key — `sub` alone is only unique WITHIN one issuer, RFC 7519); a SEPARATE table rather than a column on `users` (keeps SSO entirely additive to one of the hottest, most-edited tables). `department_id` is the ONE department SSO itself most recently granted this account, re-resolved on every login — a group removed at the IdP removes the department here too. |
 
 **Erasure (X3).** `sso_identities.user_id` gets an explicit leaf-first `PURGE_STEPS` DELETE
 entry (same "still explicit, defence in depth with `ON DELETE CASCADE`" shape as
@@ -560,12 +591,12 @@ entry (same "still explicit, defence in depth with `ON DELETE CASCADE`" shape as
 not only via the cascade. `sso_group_department_map` carries no user-linked column — no
 purge step, no purger grant (same reasoning as `departments` itself).
 
-**Grants (0027).** `secrag_app`'s default-privilege CRUD covers `sso_group_department_map`
+**Grants (0029).** `secrag_app`'s default-privilege CRUD covers `sso_group_department_map`
 and most of `sso_identities` (the login path inserts/updates its own rows directly), except
 `DELETE` on `sso_identities` is narrowed away (the app only ever INSERTs/UPDATEs one, never
 deletes one itself — `secrag_purger`'s own X3 purge step is the only deleter, same shape as
 `data_exports`/`doc_token_buckets`). `secrag_purger` gets an explicit `SELECT, DELETE,
-UPDATE (id)` on `sso_identities` (0027 checks `secrag_purger` exists first, same
+UPDATE (id)` on `sso_identities` (0029 checks `secrag_purger` exists first, same
 existence-check precedent as 0020 onward).
 
 **Admin API.** `GET /admin/sso/group-map` (`admin:read` + MFA step-up); `POST
