@@ -1,12 +1,15 @@
 """switches.deactivation_kind
 
-Revision ID: 0026_switches_deactivation_kind
-Revises: 0025_conversation_model
+Revision ID: 0028_switches_deactivation_kind
+Revises: 0027_audit_event_dedup
 Create Date: 2026-12-24
 
 Written against `next`'s head at the time this migration was authored
 (0025_conversation_model); the merge script renumbers this onto `next`'s ACTUAL head at
 merge time if another change has landed a migration there first -- never renumbered by hand.
+Renumbered 0026 -> 0028 and rechained onto `0027_audit_event_dedup` (update merge): `next`
+had landed two more migrations at the 0026/0027 slots this file had already claimed in the
+meantime, so this file now follows the real head instead, again to keep a single chain.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new, nullable column.
 
@@ -50,8 +53,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0026_switches_deactivation_kind"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0028_switches_deactivation_kind"
+down_revision: str | None = "0027_audit_event_dedup"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
