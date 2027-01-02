@@ -6,7 +6,7 @@
 On the gate server (loopback, never port 5432) it creates ``secrag_scale_<hex>``, applies
 ``db/roles.sql`` (the purger gets LOGIN) and ``alembic upgrade head``, then:
 
-1. seeds ``--big-users`` (3) synthetic users with **100,000 messages each** (random bytes
+1. seeds ``--big-users`` (10) synthetic users with **100,000 messages each** (random bytes
    under keys wrapped by a THROWAWAY master key) and ``--load-users`` ordinary accounts with
    real encrypted conversations; the seed is settled (VACUUM ANALYZE + CHECKPOINT) so the
    measured window is not the test's own write burst;
@@ -30,7 +30,12 @@ On the gate server (loopback, never port 5432) it creates ``secrag_scale_<hex>``
    against a real run where no flush stalled at all yet a max-based check still failed by a
    few ms from one sample's own baseline cost under the test's own concurrent load; the full
    round trip and the batch's max are also printed but informational only — see
-   ``_erasure_timing``); pool never exhausted (peak < pool size + overflow, no checkout
+   ``_erasure_timing``), **plus a secondary tail rule, alongside the median (never replacing
+   it): at most 1 sample's erasure work outside the flush may exceed 1.5x the 200 ms limit**
+   (the median alone only reflects a regression hitting a majority of the sampled big users; a
+   regression affecting a minority of erasures could otherwise pass the median every time —
+   the tail rule catches that case without reverting to a max-based check, which the median fix
+   above was built to avoid); pool never exhausted (peak < pool size + overflow, no checkout
    timeout); no failed load request and no lock error; every tombstone ``done``, 0 rows left;
    the longest purger transaction < 2 s. Drops the database.
 
@@ -70,6 +75,14 @@ REQUEST_LIMIT_MS = 200.0
 # single flush, or every flush in the batch, can be the one that stalls; a fixed floor flags
 # it either way, including when there is only one sample).
 FLUSH_STALL_MS = 150.0
+# Secondary tail rule (alongside the median, never replacing it): with only 3 samples the old
+# default, a regression affecting a minority of erasures (e.g. ~30% of requests, a missing
+# index) could pass the median almost every run -- P(>= 2 of 3 sampled users hit) is only
+# ~22%. At the new, larger --big-users sample this tail rule flags a regression the median
+# alone would miss: more than 1 sample exceeding 1.5x the limit is never just this test's own
+# per-sample noise (which the median check already tolerates on its own).
+TAIL_MULTIPLIER = 1.5
+TAIL_LIMIT_MS = REQUEST_LIMIT_MS * TAIL_MULTIPLIER
 PURGER_TXN_LIMIT_S = 2.0
 PASSWORD = "scale-test-password"  # throwaway accounts in a throwaway database
 # A session logs in once and then lists/reads several times. Every login is an argon2 hash
@@ -490,13 +503,25 @@ def _erasure_timing(samples: list[dict[str, Any]]) -> dict[str, Any]:
     the erasure-work subtraction (treated as 0, like the original code already did for the
     latter) rather than clamped into a false outlier or a negative "erasure work" duration.
     Works for any ``N`` including 0 (nothing to report) and 1 (the floor in ``FLUSH_STALL_MS``
-    does not need a second sample to compare against; the median of one sample is itself)."""
+    does not need a second sample to compare against; the median of one sample is itself).
+
+    ``tail_outliers``/``tail_count`` (the secondary rule, alongside the median, never
+    replacing it): a sample whose erasure work alone (``outside_flush`` -- the SAME values the
+    median is computed from, so a flush-stall sample is excluded from the tail rule exactly as
+    it already is from the median) exceeds ``TAIL_LIMIT_MS`` (1.5x ``REQUEST_LIMIT_MS``). At
+    the old default of 3 samples this would collapse to little more than a max-based check
+    (re-introducing the exact false-FAIL the median fix above resolved); it is only meaningful
+    once the sample is large enough that one or two slow requests are a small minority, not the
+    majority -- which is why raising ``--big-users`` and adding this rule are one change."""
     round_trips = [s["ms"] for s in samples]
     outside_flush = [s["ms"] - max(0.0, s["commit_ms"]) for s in samples]
     flush_outliers = [i for i, s in enumerate(samples, start=1) if s["commit_ms"] > FLUSH_STALL_MS]
+    tail_outliers = [i for i, ms in enumerate(outside_flush, start=1) if ms > TAIL_LIMIT_MS]
     return {
         "outside_flush": outside_flush,
         "flush_outliers": flush_outliers,
+        "tail_outliers": tail_outliers,
+        "tail_count": len(tail_outliers),
         "median_round_trip_ms": statistics.median(round_trips) if round_trips else 0.0,
         "max_round_trip_ms": max(round_trips) if round_trips else 0.0,
         "median_outside_flush_ms": statistics.median(outside_flush) if outside_flush else 0.0,
@@ -795,6 +820,12 @@ def run(args: argparse.Namespace) -> int:
                 f" sample(s) {timing['flush_outliers']} had a COMMIT over"
                 f" {FLUSH_STALL_MS:.0f} ms"
             )
+        if timing["tail_outliers"]:
+            print(
+                "  tail outlier (erasure work alone, counts toward the secondary tail rule):"
+                f" sample(s) {timing['tail_outliers']} exceeded {TAIL_LIMIT_MS:.0f} ms"
+                f" ({TAIL_MULTIPLIER:g}x the {REQUEST_LIMIT_MS:.0f} ms limit)"
+            )
         print(f"  message: {samples[0]['message']}")
         print(
             "  right after each: token -> HTTP "
@@ -841,6 +872,13 @@ def run(args: argparse.Namespace) -> int:
             # from being treated as a regression on its own.
             f"erasure work outside the COMMIT flush < {REQUEST_LIMIT_MS:.0f} ms"
             f" (median of {n})": timing["median_outside_flush_ms"] < REQUEST_LIMIT_MS,
+            # Secondary rule, alongside the median above, never replacing it (see
+            # `_erasure_timing`'s docstring): at the old N=3 default a regression hitting only
+            # a minority of sampled users could pass the median almost every run; at this
+            # larger N, more than 1 sample exceeding 1.5x the limit is never just this test's
+            # own per-sample noise.
+            f"at most 1 sample's erasure work over {TAIL_LIMIT_MS:.0f} ms"
+            f" ({TAIL_MULTIPLIER:g}x the limit, of {n})": timing["tail_count"] <= 1,
             "202 message states the 14-day constant": all(
                 f"within {_retention()} days." in s["message"] for s in samples
             ),
@@ -902,7 +940,7 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run")
     r.add_argument("--workers", type=int, default=8)
     r.add_argument("--load-users", type=int, default=20)
-    r.add_argument("--big-users", type=int, default=3)
+    r.add_argument("--big-users", type=int, default=10)
     r.add_argument("--warmup", type=float, default=3.0)
     r.add_argument("--cooldown", type=float, default=2.0)
     s = sub.add_parser("serve")

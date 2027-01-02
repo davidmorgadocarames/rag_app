@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import Engine, create_engine, event, func, select, text
+from sqlalchemy import Engine, create_engine, event, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -116,6 +116,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
         # state), before users.
         "doc_token_buckets",
+        # T17.2.1 (0027, block 17-D1, dormant/X13): same "still explicit" shape as
+        # doc_token_buckets above -- a job (queue state + encrypted payload), before users.
+        "jobs",
         # T21.1.1 (0024, block 21-B): membership rows, same "still explicit" shape as
         # data_exports/doc_token_buckets above -- before users.
         "user_departments",
@@ -914,6 +917,142 @@ def test_concurrent_delete_account_calls_with_the_same_code_let_exactly_one_thro
     assert _counts(db_engine, user_id)["keys"] == 0  # erased exactly once, never twice
 
 
+def _make_admin(engine: Engine) -> uuid.UUID:
+    from rag_app.db.models import User
+    from rag_app.security import hash_password
+
+    with Session(engine) as session:
+        user = User(
+            email=f"admin-{uuid.uuid4().hex[:10]}@example.test",
+            password_hash=hash_password("correct horse battery"),
+            role="admin",
+        )
+        session.add(user)
+        session.flush()
+        session.commit()
+        return user.id
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-admin-guard tests below -- same helper and same
+    reasoning as ``backend/tests/security/test_admin_api.py``'s own copy: ``db_url`` is
+    session-scoped (one physical database for the whole pytest run), so earlier tests have
+    already created admin accounts that are still live. Marks them ``deleted_at`` only (NOT
+    a real erasure: no email scrub, no session revoke) so "only remaining admin" is
+    deterministic regardless of execution order."""
+    from rag_app.db.models import User
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
+
+
+@pytest.mark.db
+def test_delete_account_409s_when_the_caller_is_the_only_remaining_admin(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Security review 2026-12-22 M2: self-service erasure (``DELETE /account``) used to let
+    the last admin erase themselves with no recovery path left (only the offline
+    ``rag_app.admin`` CLI). Same 409, same wording as
+    ``rag_app.api.admin.admin_erase_user``'s own DEC-033 guard -- this fails on the old
+    code (no guard existed in ``delete_account`` at all). Sends a valid re-auth body (M1's
+    own password+code requirement, merged in after M2 was first written) -- the guard must
+    still fire even when re-authentication itself succeeds."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    _retire_every_live_admin(db_engine)  # only THIS admin stays live
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app())
+
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert response.status_code == 409, response.text
+    assert "only remaining admin" in response.json()["detail"]
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
+    assert client.get("/auth/me", headers=auth).status_code == 200  # still a live session
+
+
+@pytest.mark.db
+def test_delete_account_allows_an_admin_to_self_erase_while_another_admin_remains(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The guard only ever counts how many LIVE admin rows are left (DEC-033's own rule,
+    shared via ``rag_app.switches.store.guard_last_live_admin``) -- self-erase stays allowed
+    whenever at least one OTHER admin remains. Sends a valid re-auth body (M1)."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    _other_admin = _make_admin(db_engine)  # keeps at least one admin alive after this erase
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app())
+
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert response.status_code == 202, response.text
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is not None
+
+
+@pytest.mark.db
+def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-last-admin-3: the guard's ``FOR UPDATE`` runs inside the same DEC-035
+    503 + Retry-After handling as ``request_erasure`` (it used to sit before that ``try`` --
+    a lock timeout there was a 500 on the old code). Sends a valid re-auth body (M1)."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    bystander_admin = _make_admin(db_engine)
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_admin})
+        busy = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
+
+
 @pytest.mark.db
 def test_an_erased_accounts_email_can_re_register_immediately(
     db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
@@ -1118,6 +1257,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
         # request, so no doc_token_buckets row exists for them either.
         "doc_token_buckets": 0,
+        # T17.2.1 (0027, block 17-D1, dormant/X13): this user never enqueued a job.
+        "jobs": 0,
         # T21.1.1/T21.1.3 (0024, block 21-B): ``_make_user`` creates this account AFTER the
         # migration's own one-off backfill already ran, so it has no department row at all
         # (never auto-backfilled after the fact) and no four-eyes request either.
@@ -1144,6 +1285,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "daily_token_budget",
         "data_exports",
         "doc_token_buckets",
+        "jobs",
         "user_departments",
         "department_grants_pending",
         "users",

@@ -8,6 +8,22 @@
 # compose stack's own ./.tombstones bind mount plays the same throwaway-export role locally);
 # a cluster-level PVC for cross-run tombstone retention (TOMBSTONE_EXPORT_RETENTION_DAYS = 30,
 # backend/src/rag_app/retention.py) is a follow-up, not required for this block's Done-when.
+#
+# `concurrencyPolicy: Forbid` + no bound on how long a run can stay "Active" is a structurally
+# worse failure mode than a plain Job: the CronJob controller counts a pod that can never start
+# (ImagePullBackOff on a bad image, same X1 placeholder issue the `migrate`/`roles` Jobs can
+# hit) as still running forever, so it never schedules a new run -- confirmed live, this exact
+# CronJob silently missed every hourly GDPR/erasure purge for 14 days this way. Two independent
+# bounds fix it:
+#   - `jobTemplate.spec.activeDeadlineSeconds: 2700` (45 min): hard k8s-level cap on the POD's
+#     own running time. A real purge run is a batched, resumable sweep (see above) that can
+#     legitimately take a while over a large `erasure_requests` backlog, so this stays well
+#     above a normal run -- but it leaves a 15 min buffer before the next hourly (3600s)
+#     schedule slot, so a genuinely stuck run is always failed (and the CronJob's "Active" list
+#     cleared) before it could collide with/delay the next one.
+#   - `startingDeadlineSeconds: 300` (5 min): if the CronJob controller itself falls behind (was
+#     down, or the schedule was otherwise missed) by more than 5 min, that slot is skipped
+#     instead of starting a very late run that would eat into the next slot's budget too.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -19,11 +35,13 @@ metadata:
 spec:
   schedule: "0 * * * *"
   concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 0
+      activeDeadlineSeconds: 2700
       # T16.1.7 (kube-linter job-ttl-seconds-after-finished): a CronJob-owned Job's cleanup
       # is the CronJob's own successfulJobsHistoryLimit/failedJobsHistoryLimit above, never a
       # per-Job ttlSecondsAfterFinished (the two can disagree on which finished Jobs survive).

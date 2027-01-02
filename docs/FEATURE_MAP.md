@@ -9,6 +9,7 @@
 3. Exit code: `0` PASS, `1` FAIL, `2` BLOCKED (no covering spec for this id, or a missing prerequisite -- e.g. nothing reachable at `--base-url`).
 4. A feature with no e2e spec (see the coverage table below) can still be checked with its own health/quality probe: `python -m rag_app.devtools.registry_check`.
 5. DA-HB-2: the **mode** column below says whether a feature's covering spec(s) create/change real remote state (`mutating` -- account creation, e-mail sending, erasure, a lab run) or only read it (`read-only`). Against a remote `--base-url`, `scripts/dev/verify.sh` refuses a `mutating` feature unless `--allow-remote-writes` is also passed; a `read-only` feature needs no flag.
+6. `FeatureEntry.switchable` (default `False`, not shown as its own column -- no entry sets it `True` as of this commit) is the ONLY way a feature can ever be a rollout target at all; a security/privacy/stack/admin/quality control never opts in, by construction. See `docs/adr/adr_phase15_switches.md`'s "Rollout enforcement" section.
 
 ## Features by group
 
@@ -542,6 +543,22 @@
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase17_docgen_bucket.md`
 
+### Jobs
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `jobs` | Generic async job queue + worker (queue, SSE progress, cancel) | 17 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `POST /jobs` registered | — | read-only |
+
+**`jobs`** -- Generic async job queue + worker (queue, SSE progress, cancel)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `16b-P`
+- Prerequisites: auth; owns the job (every {job_id} route 404s for another user's job)
+- User steps: POST /jobs to enqueue; GET /jobs/{job_id} to poll status; GET /jobs/{job_id}/events for SSE progress; POST /jobs/{job_id}/cancel to cancel
+- Observable result: unit/API tests pass; a plain 404 on all four routes outside preview-all
+- Key source files: `backend/src/rag_app/jobs/queue.py`, `backend/src/rag_app/jobs/worker.py`, `backend/src/rag_app/api/features/jobs.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase17_jobs.md`
+
 ### Data
 
 | id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
@@ -575,7 +592,7 @@
 
 ## Coverage: features with no e2e spec
 
-**30 of 47** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**31 of 48** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres
@@ -605,6 +622,7 @@
 - `streaming-v2` -- Streaming v2 (durable chat-turn tasks, SSE replay + stop)
 - `models-catalog` -- Model catalogue + per-conversation model choice
 - `docgen-bucket` -- Document-generation token bucket (admin-editable, web + MCP)
+- `jobs` -- Generic async job queue + worker (queue, SSE progress, cancel)
 - `data-export` -- GDPR/UK GDPR "export my data" (ZIP, one-use download link)
 - `inactive-accounts` -- Inactive-account lifecycle (warn / deactivate / crypto-erase)
 

@@ -1,0 +1,52 @@
+"""data_exports.session_hash
+
+Revision ID: 0029_export_session_hash
+Revises: 0028_jobs
+Create Date: 2026-12-25
+
+Written against the integration branch's head at the time this change started
+(0025_conversation_model); the merge tooling renumbers this onto the branch's ACTUAL head at
+merge time if another change has landed a migration there first -- never renumbered by hand.
+
+Expand-only: one brand-new, nullable column; the previous image never reads or writes it.
+`download_token_hash`/`download_token_encrypted` (0020) are left untouched -- the old
+query-string-token download shape they supported is replaced in application code, not in the
+schema (a column is never dropped at the same time its last reader is removed).
+
+A hash of the session id that requested the export (same `sha256` shape as
+`rag_app.security.hash_token`, computed by the application, never by Postgres) -- the download
+claim (`rag_app.privacy.export.consume_download_for_user`) matches it against the CURRENT
+session's own hash, so a download only ever succeeds for the exact session that requested the
+export.
+
+Grants: no new grant needed -- `data_exports` already has its full table-level grants (0020's
+own migration); a new COLUMN on an already-granted table needs nothing new, same precedent as
+0022's `users.last_login_at`.
+
+Purge: no new purge step needed -- this column lives on the `data_exports` row itself, removed
+with it exactly like every other column on that table (whole-row delete only, see
+`rag_app.privacy.export.purge_expired_exports`).
+
+Downgrade: always safe (unconditional `DROP COLUMN`) -- `session_hash` is a pure, re-derivable-
+from-nothing correlation value (nothing else in the schema depends on it existing), not a
+security record that itself needs preserving; no refusal guard needed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from alembic import op
+
+revision: str = "0029_export_session_hash"
+down_revision: str | None = "0028_jobs"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.execute("ALTER TABLE data_exports ADD COLUMN session_hash text")
+
+
+def downgrade() -> None:
+    op.execute("ALTER TABLE data_exports DROP COLUMN IF EXISTS session_hash")

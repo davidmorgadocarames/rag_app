@@ -24,7 +24,7 @@ from rag_app.api.deps import SessionDep, rate_limit_account
 from rag_app.api.schemas import MeFeatureOut, MeFeaturesResponse
 from rag_app.authz import require_permission
 from rag_app.features import REGISTRY
-from rag_app.rollout import get_rollout
+from rag_app.rollout import get_rollout, is_enabled_for
 
 ROUTE_PATH = "/me/features"
 
@@ -44,9 +44,16 @@ router = APIRouter()
     ],
 )
 def me_features(user: CurrentUserDep, session: SessionDep) -> MeFeaturesResponse:
-    del user  # authentication only -- the response never depends on WHO is asking
+    # `enabled_for_me` is computed per caller now, so
+    # the docstring's older "the response never depends on WHO is asking" is no longer true
+    # for that one field -- `rollout`/`name`/`id` still do not.
     out = [
-        MeFeatureOut(id=entry.id, name=entry.name, rollout=get_rollout(session, entry.id))
+        MeFeatureOut(
+            id=entry.id,
+            name=entry.name,
+            rollout=get_rollout(session, entry.id),
+            enabled_for_me=is_enabled_for(session, entry.id, user),
+        )
         for entry in REGISTRY
         if entry.stage == "launched"
     ]

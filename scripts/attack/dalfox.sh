@@ -27,7 +27,8 @@ mkdir -p "$out_dir"
 container_name="secrag-attack-dalfox-${RUN_ID:-$$}"
 
 attack_run_with_kill_watch "$run_dir" "$container_name" "dalfox" \
-  docker run --rm --name "$container_name" -v "$out_dir:/out:rw" "$DALFOX_IMAGE" \
+  docker run --rm --network "$ATTACK_NETWORK" --name "$container_name" \
+  -v "$out_dir:/out:rw" "$DALFOX_IMAGE" \
   url "$target" --format json -o /out/findings.json "$@"
 
 printf '%s\n' "$out_dir/findings.json"
