@@ -255,6 +255,7 @@ def admin_switches_set(
         # A well-formed request, refused on policy grounds (a security/privacy/
         # stack/admin control, or a feature that never opted in) -- 422, distinct from the
         # 400 every other validation failure below still gets.
+        session.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except (SwitchValidationError, RolloutValidationError) as exc:
         session.rollback()
