@@ -1309,11 +1309,11 @@ def delete_account(
                 ) from exc
         request_erasure(session, user.id)
     except OperationalError as exc:
-        # The short transaction (the TOTP/recovery claim above, and/or the last-admin
-        # guard's FOR UPDATE) hit its lock/statement timeout (another transaction holds
-        # the user's row): nothing was changed (rolled back) -- a retryable 503, not a 500
-        # (DA-G1-4; DA-sec-last-admin-3 for the guard). The user's code is not burned, a
-        # retry with a fresh one works.
+        # The short transaction (or the last-admin guard's FOR UPDATE) hit its lock/statement
+        # timeout (another transaction holds the row): nothing was changed (rolled back) — a
+        # retryable 503, not a 500 (DA-G1-4; DA-sec-last-admin-3 for the guard).
+        # Rolls back the TOTP/recovery claim above too (never committed on its own) -- the
+        # user's code is not burned, a retry with a fresh one works.
         session.rollback()
         if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
             raise HTTPException(
