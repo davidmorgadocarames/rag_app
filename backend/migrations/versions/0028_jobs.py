@@ -1,7 +1,7 @@
 """jobs: generic async job queue (T17.2.1, block 17-D1)
 
-Revision ID: 0027_jobs
-Revises: 0026_chunk_hidden_text
+Revision ID: 0028_jobs
+Revises: 0027_audit_event_dedup
 Create Date: 2026-12-22
 
 Written against `next`'s head at the time this block started (0023_doc_token_buckets);
@@ -74,8 +74,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0027_jobs"
-down_revision: str | None = "0026_chunk_hidden_text"
+revision: str = "0028_jobs"
+down_revision: str | None = "0027_audit_event_dedup"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
