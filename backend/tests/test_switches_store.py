@@ -6,6 +6,7 @@ expiry, and the per-category convenience read helpers every real call site (``au
 from __future__ import annotations
 
 import datetime as dt
+import threading
 import uuid
 
 import pytest
@@ -25,12 +26,54 @@ def _master_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
 
 
+@pytest.fixture()
+def switchable_feature_id(monkeypatch: pytest.MonkeyPatch) -> str:
+    """No real launched feature is switchable today (see
+    ``test_rollout_never_switchable.py``) -- the mode-shape tests below (percentage range,
+    non-empty groups) need a target that CLEARS ``validate_rollout_target`` to reach their
+    own, later checks, so this patches one real entry's ``switchable`` flag, via
+    ``rag_app.rollout``'s own ``REGISTRY`` binding (its lazy lookup reads this at call
+    time)."""
+    import dataclasses
+
+    import rag_app.rollout as rollout_module
+    from rag_app.features import REGISTRY
+
+    feature_id = "stack-health-endpoint"
+    patched = tuple(
+        dataclasses.replace(entry, switchable=True) if entry.id == feature_id else entry
+        for entry in REGISTRY
+    )
+    monkeypatch.setattr(rollout_module, "REGISTRY", patched)
+    return feature_id
+
+
 def _make_admin(session: Session) -> uuid.UUID:
     user = User(email=f"{uuid.uuid4().hex}@example.test", password_hash="x", role="admin")
     session.add(user)
     session.flush()
     session.commit()
     return user.id
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-active-admin guard tests below (same reasoning as
+    ``backend/tests/security/test_admin_api.py``'s own helper of the same name, DEC-033):
+    ``db_engine`` is session-scoped (one physical database for the whole pytest run), so
+    earlier tests in THIS file and others have already created other admin accounts that
+    are still live and not suspended -- without this, the guard's own "any OTHER active
+    admin" check always finds one of those unrelated accounts and the test below would pass
+    for the wrong reason (never actually exercising "only two admins left"). Marks every
+    live admin ``deleted_at`` only (never a real erasure)."""
+    from sqlalchemy import update
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
 
 
 # --- validation ------------------------------------------------------------------------------
@@ -105,30 +148,88 @@ def test_set_switch_rollout_delegates_to_validate_rollout_target(db_engine: Engi
             )
 
 
-def test_set_switch_rollout_percentage_needs_an_in_range_integer(db_engine: Engine) -> None:
+def test_set_switch_rollout_percentage_needs_an_in_range_integer(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="percentage"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="percentage",
                 admin_user_id=admin_id,
             )
 
 
-def test_set_switch_rollout_groups_needs_a_non_empty_list(db_engine: Engine) -> None:
+def test_set_switch_rollout_groups_needs_a_non_empty_list(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="group list"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="groups",
                 admin_user_id=admin_id,
             )
+
+
+def test_set_switch_rollout_groups_rejects_an_unprefixed_name(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
+    """DA review: a bare, unnamespaced role/department string (e.g. ``"admin"``, the shape
+    the pre-fix code accepted) is now an "unknown group" -- the admin must say which
+    vocabulary (``role:``/``dept:``) they mean."""
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        with pytest.raises(store.SwitchValidationError, match="unknown group"):
+            store.set_switch(
+                session,
+                switch_id=store.rollout_id(switchable_feature_id),
+                category="rollout",
+                mode="groups",
+                admin_user_id=admin_id,
+                groups=["admin"],
+            )
+
+
+@pytest.mark.parametrize("department_code", ["accounting", "Accounting", " accounting", "SALES "])
+def test_set_switch_rollout_groups_accepts_a_real_department_code_namespaced(
+    db_engine: Engine, switchable_feature_id: str, department_code: str
+) -> None:
+    """A real, existing department code (any case/whitespace it was actually seeded with --
+    no normalisation happens anywhere, same as the pre-existing ``Department.code`` column
+    itself) is accepted VERBATIM as ``dept:<code>``. The actual role/department NAMESPACE
+    collision this exists to guard against (a department literally coded ``"admin"``) is
+    proven end to end, through the real read side, by
+    ``backend/tests/test_rollout_enforce.py::
+    test_fixture_router_groups_mode_a_department_named_admin_never_satisfies_the_admin_role``
+    -- not repeated here, since ``role:admin``/``role:user`` are themselves always valid
+    group names (they ARE real roles), so asserting their refusal for a same-named
+    department would be testing the wrong thing."""
+    from rag_app.db.models import Department
+
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        session.add(Department(code=department_code, name="department-code fixture"))
+        session.flush()
+
+        record = store.set_switch(
+            session,
+            switch_id=store.rollout_id(switchable_feature_id),
+            category="rollout",
+            mode="groups",
+            admin_user_id=admin_id,
+            groups=[f"dept:{department_code}"],
+        )
+        assert record.groups == (f"dept:{department_code}",)
+        # Never committed (same discipline as every other test here reading/writing
+        # against the session-scoped shared database) -- the `with Session(...)` block
+        # closing without a commit discards this test's Department row and switch write.
 
 
 # --- round trip, expiry, clear -----------------------------------------------------------
@@ -344,6 +445,100 @@ def test_is_model_retired(db_engine: Engine) -> None:
         )
         session.commit()
         assert store.is_model_retired(session, "gpt-4.1-mini") is True
+
+
+# --- last-active-admin guard (security review 2026-12-22 M2) --------------------------------
+
+
+def test_set_switch_guard_is_race_safe_when_two_admins_suspend_each_other(
+    db_engine: Engine,
+) -> None:
+    """Two admins racing to suspend EACH OTHER at the same instant must never both succeed
+    (that would leave zero active admins) and must never both be refused (one of them is
+    always still allowed, since two admins start out active) -- the ``FOR UPDATE`` row lock
+    in :func:`store.guard_last_active_admin` serialises the two attempts on the same admin
+    rows: whichever wins the lock first suspends the other and commits; the second only
+    re-reads the switches table (now showing one admin suspended) once the first has
+    released the lock, and is refused because the target would then be the last one left."""
+    _retire_every_live_admin(db_engine)  # exactly these two admins are live below
+    with Session(db_engine) as session:
+        admin_a = _make_admin(session)
+        admin_b = _make_admin(session)
+
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+    lock = threading.Lock()
+
+    def _suspend(label: str, acting_admin_id: uuid.UUID, target_id: uuid.UUID) -> None:
+        barrier.wait()
+        with Session(db_engine) as session:
+            try:
+                store.set_switch(
+                    session,
+                    switch_id=store.accounts_suspend_user_id(target_id),
+                    category="accounts",
+                    mode="on",
+                    admin_user_id=acting_admin_id,
+                    reason="race test",
+                )
+                session.commit()
+                outcome = "ok"
+            except store.LastActiveAdminError:
+                session.rollback()
+                outcome = "refused"
+        with lock:
+            results[label] = outcome
+
+    t1 = threading.Thread(target=_suspend, args=("a_suspends_b", admin_a, admin_b))
+    t2 = threading.Thread(target=_suspend, args=("b_suspends_a", admin_b, admin_a))
+    t1.start()
+    t2.start()
+    t1.join(timeout=60)
+    t2.join(timeout=60)
+
+    assert set(results.values()) == {
+        "ok",
+        "refused",
+    }, f"exactly one of the two concurrent suspensions must win, got {results}"
+    with Session(db_engine) as session:
+        suspended = {
+            "a": store.is_user_suspended(session, admin_a),
+            "b": store.is_user_suspended(session, admin_b),
+        }
+    assert (
+        sum(suspended.values()) == 1
+    ), f"exactly one admin must end up suspended, never both or neither: {suspended}"
+
+    # Cleanup: db_engine is session-scoped across the whole run.
+    with Session(db_engine) as session:
+        store.clear_switch(session, store.accounts_suspend_user_id(admin_a))
+        store.clear_switch(session, store.accounts_suspend_user_id(admin_b))
+        session.commit()
+
+
+def test_guard_last_live_admin_refuses_when_the_target_is_the_only_live_admin(
+    db_engine: Engine,
+) -> None:
+    """``guard_last_live_admin`` backs ``DELETE /account``'s self-erase path (security
+    review 2026-12-22 M2) -- same ``FOR UPDATE`` count shape as DEC-033's own guard, but it
+    cares about ANY other live admin row regardless of suspension (a suspended admin can
+    still be reactivated)."""
+    _retire_every_live_admin(db_engine)
+    with Session(db_engine) as session:
+        only_admin = _make_admin(session)
+        with pytest.raises(store.LastActiveAdminError, match="only remaining admin"):
+            store.guard_last_live_admin(session, only_admin)
+        session.rollback()
+
+
+def test_guard_last_live_admin_allows_erasing_one_admin_while_another_stays_live(
+    db_engine: Engine,
+) -> None:
+    with Session(db_engine) as session:
+        _other_admin = _make_admin(session)
+        target_admin = _make_admin(session)
+        store.guard_last_live_admin(session, target_admin)  # must not raise
+        session.rollback()
 
 
 # --- per-test restore proof -------------------------------------------------------------

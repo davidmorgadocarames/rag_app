@@ -2376,6 +2376,41 @@ def test_cnpg_failover_drill_passes_immediately_when_already_healthy(tmp_path: P
     assert "waited 0s" in proc.stdout
 
 
+# --- `sandbox-image` step (builds + smoke-runs deploy/k8s/sandbox/image, CI gap fix) -------
+# Kept deliberately separate from the rest of this file's own sections above/below (a sibling
+# block edits this file too, around the same time) -- only `--list`/`--only` parsing is
+# exercised here (cheap, no docker/stack needed); the real build+boot is smoke_test.sh's own
+# job, proven directly against a real image, not re-tested at this unit level.
+
+
+@needs_tools
+def test_sandbox_image_is_docker_marker_stack_only_not_fast(tmp_path: Path) -> None:
+    """A multi-stage image build + container boot is too heavy for --fast's budget -- same
+    `docker` stack marker family as `restart-check`, so it must be absent from --fast's step
+    set and present (needing the stack) in --list."""
+    repo = _make_repo(tmp_path)
+    listed = _gate(repo, "--list")
+    assert listed.returncode == 0, listed.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in listed.stdout.splitlines() if line.split()[:1]
+    }
+    assert "sandbox-image" in lines, "sandbox-image missing from --list"
+    assert lines["sandbox-image"] == "docker", "sandbox-image must be the docker-marker stack"
+
+    fast = _gate(repo, "--fast")
+    assert "sandbox-image" not in fast.stdout, "sandbox-image must never run under --fast"
+
+
+@needs_tools
+def test_sandbox_image_is_a_real_dispatchable_step_name(tmp_path: Path) -> None:
+    """A cheap, no-docker-needed sanity check that `sandbox-image` is a real step name `--only`
+    recognises (is_step) -- the same way every other step name is validated."""
+    proc = _gate(_make_repo(tmp_path), "--only", "sandbox-image,not-a-real-step")
+    assert proc.returncode == 2, proc.stdout
+    assert "unknown step: not-a-real-step" in proc.stdout + proc.stderr
+    assert "unknown step: sandbox-image" not in proc.stdout + proc.stderr
+
+
 # ===========================================================================================
 # Heavy-step result cache (--cache/--no-cache), train-mode pytest/ci-parity dedupe, the
 # timing-class step reorder, and the --timing lane's atomic state write.

@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from rag_app.accounts.inactivity import (
+    SecuritySuspensionError,
     account_status,
     list_expiring_accounts,
     reactivate_account,
@@ -166,11 +167,18 @@ def admin_inactive_accounts(session: SessionDep) -> ExpiringAccountsResponse:
 def admin_inactive_accounts_reactivate(
     user_id: str, admin: CurrentUserDep, session: SessionDep
 ) -> ReactivateAccountResponse:
+    """Security review 2026-12-22 L4: refuses (409) instead of clearing the switch when the
+    account is suspended by a human admin action, not by this feature's own automatic cycle
+    -- see ``rag_app.accounts.inactivity.reactivate_account``'s own docstring."""
     try:
         target_id = uuid.UUID(user_id)
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such account") from exc
-    cleared = reactivate_account(session, target_id)
+    try:
+        cleared = reactivate_account(session, target_id)
+    except SecuritySuspensionError as exc:
+        session.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if not cleared:
         session.rollback()
         raise HTTPException(status.HTTP_404_NOT_FOUND, "that account is not deactivated")

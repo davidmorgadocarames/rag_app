@@ -395,8 +395,9 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    erases through the request path and purges as `secrag_purger`. **Local runner:** compose
    service `purger` (jobs image, `loop --interval ${PURGE_INTERVAL_SECONDS:-3600}`, runs as
    the WSL user so the exports are theirs). **Gate step `erasure-scale`**
-   (`rag_app.devtools.erasure_scale`, throwaway `secrag_scale_*` database): three synthetic
-   users with 100,000 messages each, the real API in a child process (pool 5 + 10), 8
+   (`rag_app.devtools.erasure_scale`, throwaway `secrag_scale_*` database): ten synthetic
+   users (`--big-users`, raised from an earlier 3 — see the addendum below) with 100,000
+   messages each, the real API in a child process (pool 5 + 10), 8
    workers of sessions (a login, then 6 listings and a read; a few stub chat calls — no GPU);
    each synthetic user erases itself during the load. Criteria (`_erasure_timing`): the
    **median**, over the batch, of each request's erasure work *outside* its own COMMIT's
@@ -410,14 +411,17 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    load (8 workers' argon2 logins competing with the co-located Postgres for CPU) with no
    flush stall at all, and a max-based check still failed on that run. Both exclusions still
    catch a real regression: a uniform 2x slowdown in erasure work raises the median past the
-   limit regardless of the flush or of which statistic is used. The full round trip and the
-   batch's max are printed, informational only; every sample and its COMMIT time are
-   printed. The seed is settled (VACUUM ANALYZE + CHECKPOINT) before the measured window.
-   Measured on 2026-09-30 (6 runs, 18 requests): erasure request 35-74 ms (median per run
-   39-60 ms; the transaction 17-32 ms), ~2,400 load requests per run with 0 failures, 0 lock
-   errors, 0 pool timeouts, pool peak **9 of 15**; the purger killed at 16,000 messages
-   (tombstone `running`), an overlapping run skipped, the next run purged the 300,000
-   messages in 2.2-3.3 s (tombstones `done`, 0 rows left, longest transaction ≤ 0.044 s).
+   limit regardless of the flush or of which statistic is used. **Plus a secondary tail
+   rule, alongside the median, never replacing it:** at most 1 sample's erasure work (same,
+   flush-excluded values) may exceed 1.5x the limit — see the addendum below for why. The
+   full round trip and the batch's max are printed, informational only; every sample and its
+   COMMIT time are printed. The seed is settled (VACUUM ANALYZE + CHECKPOINT) before the
+   measured window. Measured on 2026-09-30 (6 runs, 18 requests, `--big-users 3`): erasure
+   request 35-74 ms (median per run 39-60 ms; the transaction 17-32 ms), ~2,400 load requests
+   per run with 0 failures, 0 lock errors, 0 pool timeouts, pool peak **9 of 15**; the purger
+   killed at 16,000 messages (tombstone `running`), an overlapping run skipped, the next run
+   purged the 300,000 messages in 2.2-3.3 s (tombstones `done`, 0 rows left, longest
+   transaction ≤ 0.044 s). Re-measured after the `--big-users` raise: see the addendum below.
 7. Global daily answer cap (R6-1). *Landed in 11.2 (T11.2.14):* registration is open and
    every cloud request arrives through one shared proxy IP, so the per-IP limiter cannot
    bound total spend and the budget alert only notifies. `rag_app.usage_cap` counts
@@ -1071,6 +1075,28 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    load, never a caught regression. Both timing-class steps now sit before the LLM-heavy
    steps in the step order a `--full`/`--only` run uses, so the machine is still at its
    pre-`eval` load when either one measures wall-clock time.
+
+   **Addendum — a larger sample plus a secondary tail rule for `erasure-scale` (follow-up
+   fix).** At the original `--big-users 3`, the median check above only reflects a regression
+   that hits at least 2 of the 3 sampled users: a regression affecting a minority of erasures
+   (e.g. a missing index slowing ~30% of requests) had roughly a 1-in-5 chance of being caught
+   by any single run, a real detection gap that predates this fix and was not introduced by
+   the flush/median changes above. `--big-users` is raised to 10 (confirmed against a real
+   `gate.sh --only erasure-scale` run to stay comfortably inside the step's time budget), and
+   a second rule now runs alongside the median, never replacing it: at most 1 sample's erasure
+   work (same flush-excluded values the median already uses) may exceed 1.5x the 200 ms limit.
+   At the old N=3 this second rule would have collapsed to little more than a max-based check
+   (reintroducing the exact false-FAIL the median fix above was built to avoid), which is why
+   the sample-size raise and the tail rule are one coupled change, not two independent ones.
+   Confirmed against synthetic data built from the same DA worked example (a deterministic 3-
+   of-10 samples at 5x the limit): passes the median alone but fails the tail rule, closing the
+   gap; a uniform slowdown across every sample still fails both rules (no regression in the
+   existing coverage); normal concurrent-load noise at the new sample size passes both.
+   **Known limitation, stated up front:** the 1.5x multiplier is a fixed threshold tuned
+   against the host's observed noise at the time of this fix, not a statistically derived
+   bound — a host with persistently noisier timing than this one could see the tail rule flap
+   on legitimate noise, the same class of risk the median fix above already accepted for its
+   own 200 ms limit.
 
    **Addendum — a step-result cache for the heaviest, most file-scoped steps.** `eval`,
    `zap-baseline`, `security-headers`, `restart-check`, `backup-drill` and the live `--k8s`

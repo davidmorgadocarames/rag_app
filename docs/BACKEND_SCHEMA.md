@@ -415,7 +415,7 @@ renumbered onto `next`'s actual head at merge time if needed (DEC-075)
 
 | Table | Columns (type; nullable = null) | Notes |
 |---|---|---|
-| `data_exports` (0020) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid NOT NULL → `users` (CASCADE) · `status` text default `'pending'` (`pending`/`running`/`done`/`failed`, CHECK) · `requested_at` timestamptz default `now()` · `completed_at`/`expires_at`/`downloaded_at` timestamptz null · `download_token_hash` text null unique · `download_token_encrypted`/`file_encrypted` bytea null · `error` text null · `updated_at` timestamptz default `now()` | One row per GDPR/UK GDPR arts. 15+20 export request/run — see `rag_app.privacy.export` for the full read/write shape. `download_token_hash` verifies a presented token (one-use, X10, same `UPDATE ... RETURNING` shape as `rag_app.invites.redeem_invite`); `download_token_encrypted` is the SAME raw token, Fernet-encrypted with the OWNER's own per-user data key (recoverable, so the status endpoint can show it back to its owner) — never the master key alone, never a plaintext column. `file_encrypted` is the built ZIP, encrypted the same way; nulled by the download endpoint in the SAME transaction that consumes the token, or opportunistically by the user's next request if a previous export expired unclaimed (documented residual — no dedicated age-based sweep Job for this table in this version). The 24h request cap is a `pg_advisory_xact_lock` per user, not a column on this table. |
+| `data_exports` (0020, `session_hash` added 0027) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid NOT NULL → `users` (CASCADE) · `status` text default `'pending'` (`pending`/`running`/`done`/`failed`, CHECK) · `requested_at` timestamptz default `now()` · `completed_at`/`expires_at`/`downloaded_at` timestamptz null · `download_token_hash` text null unique · `download_token_encrypted`/`file_encrypted` bytea null · `session_hash` text null · `error` text null · `updated_at` timestamptz default `now()` | One row per GDPR/UK GDPR arts. 15+20 export request/run — see `rag_app.privacy.export` for the full read/write shape. `download_token_hash`/`download_token_encrypted` are the OLD query-string-token shape (kept, expand-only; no longer written or read). `session_hash` is a hash of the session that requested the export; the download claim (`POST /account/export/download`, a fresh one-time TOTP/recovery code + this id) only matches a row whose `session_hash` equals the CURRENT session's own hash. `file_encrypted` is the built ZIP, Fernet-encrypted with the OWNER's own per-user data key; nulled by the download endpoint in the SAME transaction that consumes the row, or opportunistically by the user's next request if a previous export expired unclaimed. The 24h request cap is a `pg_advisory_xact_lock` per user, not a column on this table; an age-based sweep (`rag_app.privacy.export.purge_expired_exports`, wired into the hourly purger) deletes a never-downloaded, expired row. |
 
 **Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
 carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
@@ -543,3 +543,34 @@ a department).
 request is pending — same discipline as 0006's role-downgrade refusal: once that data
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
+
+## 17. Migration 0027_jobs (block 17-D1, T17.2.1-3) — dormant (X13); written against
+`next`'s head at the time this block started (0023_doc_token_buckets); number/`down_revision`
+renumbered onto `next`'s actual head during update-merge rounds, most recently onto
+`0026_chunk_hidden_text`
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `jobs` (0027) | `id` uuid PK · `user_id` uuid NOT NULL → `users` (CASCADE) · `kind` text · `status` text default `'queued'` CHECK (`queued`/`starting`/`running`/`done`/`failed`/`cancelled`) · `payload` bytea · `v` smallint default `1` · `cancel_requested` boolean default `false` · `lease_owner` text null · `lease_expires_at` timestamptz null · `attempts` int default `0` · `next_run_at` timestamptz null · `progress` smallint default `0` CHECK (0-100) · `revision` int default `0` · `error` text null · `created_at`/`updated_at` timestamptz default `now()` | One generic, cross-process job queue (DEC-085) — the SAME mechanism every later producer (16b-roles-be's `chat_generation`, a future doc-gen/tex-sandbox job) enqueues through, instead of each inventing its own. A worker claims the OLDEST eligible row with `FOR UPDATE SKIP LOCKED` (`rag_app.jobs.queue.claim_next`) — a fresh `queued` row or a `starting`/`running` row whose lease already expired (same "staleness decided only by the row's own `lease_expires_at`" contract as `stream_tasks`, DA-15-stream-be-fix-1); `pg_notify('jobs_queue', ...)` on enqueue wakes an idle worker (`rag_app.jobs.worker.listen_for_wakeup`'s `LISTEN jobs_queue`) instead of only polling. `payload` is Fernet-encrypted with the owning user's data key (same scheme as `messages.content_encrypted`). `revision` increments on every status/progress change and is the SSE `id:` line (`rag_app.api.features.jobs`) — a coarser, "current state only" `Last-Event-ID` contract than `stream_events`' full per-`seq` replay log on purpose; 17-D3's own T17.2.7 adds a genuine resumable per-job event table for job OUTPUT later. See `docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries. |
+
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `doc_token_buckets`'s own step), right before `users`.
+
+**Grants (0027).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0023's `doc_token_buckets`) — the app/worker only ever insert/update a job
+row, never delete one; the X3 purge step is the only deleter. `secrag_purger` gets `SELECT,
+DELETE, UPDATE (user_id)` — same triple as `doc_token_buckets`'s own 0023 grant. `secrag_backup`
+needs nothing new. 0027 checks that `secrag_purger` exists first (same existence-check
+precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.jobs`'s router is registered `stage="dormant"` —
+none of `POST /jobs`, `GET /jobs/{job_id}`, `GET /jobs/{job_id}/events` or
+`POST /jobs/{job_id}/cancel` exists in the normal (prod) shape; no worker process is wired
+into any deployment target yet either (16b-roles-k8s's own scope). See
+`docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a job row is reproducible
+operational state (worst case, an in-flight job is lost on a restore and the caller
+resubmits it), never data that must outlive the table (same reasoning as 0023's
+`doc_token_buckets`).

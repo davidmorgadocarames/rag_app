@@ -76,7 +76,7 @@ from rag_app.assistant.memory import (
     select_last_turn,
     summarize_turn,
 )
-from rag_app.authz import declare_owned_route, require_permission
+from rag_app.authz import declare_owned_route, record_authz_denied, require_permission
 from rag_app.config import get_settings
 from rag_app.cost import estimate_cost
 from rag_app.crypto import decrypt, encrypt, unwrap_key
@@ -233,13 +233,21 @@ def _record_hidden_text_citations(session: Session, user_id: uuid.UUID, answer: 
 
 
 def _get_owned_conversation(session: Session, user_id: uuid.UUID, conv_id: str) -> Conversation:
-    """Load a conversation the user owns, or 404 (no existence leak for others')."""
+    """Load a conversation the user owns, or 404 (no existence leak for others').
+
+    T15.24.5 (V16.3.2): a 404 for an EXISTING id the caller does not own (never the
+    malformed-UUID branch above -- that is an ordinary bad request, not an ownership probe)
+    writes a deduped ``audit.EVENT_AUTHZ_DENIED`` row -- see ``rag_app.authz.
+    record_authz_denied``."""
     try:
         cid = uuid.UUID(conv_id)
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found") from exc
     conv = session.get(Conversation, cid)
     if conv is None or conv.user_id != user_id:
+        record_authz_denied(
+            session, user_id=user_id, target="conversation_id", result="ownership_404"
+        )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
     return conv
 
