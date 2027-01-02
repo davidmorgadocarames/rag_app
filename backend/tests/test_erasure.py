@@ -116,6 +116,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
         # state), before users.
         "doc_token_buckets",
+        # T17.2.1 (0027, block 17-D1, dormant/X13): same "still explicit" shape as
+        # doc_token_buckets above -- a job (queue state + encrypted payload), before users.
+        "jobs",
         # T21.1.1 (0024, block 21-B): membership rows, same "still explicit" shape as
         # data_exports/doc_token_buckets above -- before users.
         "user_departments",
@@ -780,6 +783,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
         # request, so no doc_token_buckets row exists for them either.
         "doc_token_buckets": 0,
+        # T17.2.1 (0027, block 17-D1, dormant/X13): this user never enqueued a job.
+        "jobs": 0,
         # T21.1.1/T21.1.3 (0024, block 21-B): ``_make_user`` creates this account AFTER the
         # migration's own one-off backfill already ran, so it has no department row at all
         # (never auto-backfilled after the fact) and no four-eyes request either.
@@ -806,6 +811,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "daily_token_budget",
         "data_exports",
         "doc_token_buckets",
+        "jobs",
         "user_departments",
         "department_grants_pending",
         "users",
