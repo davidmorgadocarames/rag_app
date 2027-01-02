@@ -140,24 +140,129 @@ def test_cheap_checks_runs_workflow_lint_parity_and_dormant() -> None:
     assert steps.index(install_step) < steps.index(gate_step)
 
 
-def test_no_untrusted_github_context_interpolated_directly_in_a_run_script() -> None:
-    """DEBT-045 generalised to every workflow still on `next`: an attacker-controlled
-    context value (PR title/body, a ref name, an issue title, ...) pasted directly into a
-    `run:` script via `${{ ... }}` is shell-injected before the script ever runs -- GitHub's
-    own fix is always to pass it through `env:` first. ci.yml's own `${{ github.event_name
-    }}`-style values must never appear inside a `run:` block; only inside `env:`/`with:`."""
-    ci = _ci()
-    # Context paths an attacker can shape via a PR/issue/ref they control.
-    untrusted = re.compile(
-        r"\$\{\{\s*(github\.event\.|github\.head_ref|github\.event_name"
-        r"|inputs\.|steps\.[\w-]+\.outputs\.)"
-    )
+# ci.yml used to interpolate `${{ github.sha }}` directly inside a run: script even
+# though github.sha itself is a GitHub-controlled, non-attacker-shaped value (unlike
+# github.event.*/head_ref/event_name/inputs.*/steps.*.outputs.*, which the old,
+# narrower version of this test already rejected). `github.sha`/`github.ref` are trusted
+# per GitHub's own docs, but a plain grep (and zizmor/actionlint-style tooling) cannot
+# tell a trusted context apart from an attacker-shaped one by the expression text alone --
+# so the rule is now "no `${{ ... }}` expression of any kind inside run:, no exceptions by
+# default", with a reviewed, hard-coded allow-list for the rare provably-constant case.
+# Empty today: GH_SHA now travels through env: like every other context value in that step.
+ALLOWED_CONSTANT_EXPRESSIONS_IN_RUN: frozenset[str] = frozenset()
+
+_EXPRESSION_RE = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+
+
+def _interpolated_expressions_in_run(
+    ci: dict, allowed: frozenset[str] = ALLOWED_CONSTANT_EXPRESSIONS_IN_RUN
+) -> list[tuple[str, str]]:
+    """(step name, expression text) for every `${{ ... }}` found inside a step's `run:`
+    script that is not in `allowed`. Only inspects `run:` -- `env:`/`with:` are where an
+    expression belongs."""
+    hits: list[tuple[str, str]] = []
     for step in _all_steps(ci):
         run = step.get("run", "")
-        assert not untrusted.search(run), (
-            f"step {step.get('name')!r} interpolates an untrusted/dynamic expression "
-            "directly inside run: -- pass it through env: instead (DEBT-045)"
-        )
+        for match in _EXPRESSION_RE.finditer(run):
+            expr = match.group(1)
+            if expr not in allowed:
+                hits.append((step.get("name", "<unnamed>"), expr))
+    return hits
+
+
+def test_no_expression_interpolated_directly_in_a_run_script() -> None:
+    """Any `${{ ... }}` expression -- attacker-controlled or not --
+    pasted directly into a `run:` script is either shell-injected before the script runs
+    (if attacker-shaped) or simply indistinguishable from that case by any static tool (if
+    not). GitHub's own fix is always to pass the value through `env:` first; ci.yml's real
+    sandbox-image step does this for GH_EVENT_NAME/GH_BASE_SHA/GH_BEFORE_SHA/GH_SHA."""
+    hits = _interpolated_expressions_in_run(_ci())
+    assert (
+        not hits
+    ), f"step(s) interpolate an expression directly inside run: instead of env: -- {hits}"
+
+
+def test_bare_github_sha_or_ref_literal_inside_run_is_rejected() -> None:
+    """Common-failure regression case: a bare `github.sha`/`github.ref` literal pasted
+    into run: (single line, no other context around it) must
+    be caught even though github.sha/github.ref are themselves GitHub-controlled, not
+    attacker-shaped -- the old, narrower regex explicitly special-cased them out."""
+    ci = yaml.safe_load(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: sha\n"
+        '        run: git diff --quiet "$base" "${{ github.sha }}"\n'
+        "      - name: ref\n"
+        '        run: echo "${{ github.ref }}"\n'
+    )
+    hits = _interpolated_expressions_in_run(ci)
+    assert hits == [("sha", "github.sha"), ("ref", "github.ref")]
+
+
+def test_expression_buried_deep_in_a_multiline_literal_run_block_is_caught() -> None:
+    """Edge case: a literal block scalar (`run: |`) run script with the expression on a
+    line far from the first -- the checker must not only look at the first line."""
+    ci = yaml.safe_load(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: multiline\n"
+        "        run: |\n"
+        '          echo "step 1"\n'
+        '          echo "step 2"\n'
+        '          echo "${{ github.sha }}"\n'
+    )
+    hits = _interpolated_expressions_in_run(ci)
+    assert hits == [("multiline", "github.sha")]
+
+
+def test_expression_inside_a_folded_scalar_run_block_is_caught() -> None:
+    """Edge case: a folded block scalar (`run: >`) joins its lines with spaces before this
+    checker ever sees the string -- confirm the expression is still found regardless of
+    the YAML scalar style used to write the run: script."""
+    ci = yaml.safe_load(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: folded\n"
+        "        run: >\n"
+        "          echo\n"
+        '          "${{ github.ref }}"\n'
+    )
+    hits = _interpolated_expressions_in_run(ci)
+    assert hits == [("folded", "github.ref")]
+
+
+def test_expression_inside_env_is_not_flagged() -> None:
+    """The fix this rule enforces: the same value moved into env: (and referenced from
+    run: as a shell variable) must stay allowed -- only the literal `${{ ... }}` inside
+    run: is the problem."""
+    ci = yaml.safe_load(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: env-only\n"
+        "        env:\n"
+        "          GH_SHA: ${{ github.sha }}\n"
+        "        run: |\n"
+        '          echo "$GH_SHA"\n'
+    )
+    assert _interpolated_expressions_in_run(ci) == []
+
+
+def test_allow_list_mechanism_exempts_only_the_listed_expression() -> None:
+    """Documents and proves the one escape hatch: an expression explicitly passed in
+    `allowed` is exempt, but every other expression in the same run: script still is not."""
+    ci = yaml.safe_load(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - name: mixed\n"
+        '        run: echo "${{ some.constant }}" "${{ github.sha }}"\n'
+    )
+    hits = _interpolated_expressions_in_run(ci, allowed=frozenset({"some.constant"}))
+    assert hits == [("mixed", "github.sha")]
 
 
 def test_ci_pins_the_same_actionlint_as_the_local_installer() -> None:

@@ -134,21 +134,31 @@ def test_a_request_with_no_session_cookie_at_all_fails_auth_before_csrf_is_even_
     exempt is gone -- a request with no session cookie at all now fails authentication
     itself (401, from ``get_current_user``) well before ``require_csrf`` ever runs."""
     fresh_client = _client()  # no cookie jar entry at all
-    response = fresh_client.delete("/account")
+    # httpx 0.28's `.delete()` convenience method dropped its `json` parameter (spec
+    # ambiguity); `.request("DELETE", ...)` is the one way left to send a DELETE body.
+    response = fresh_client.request(
+        "DELETE", "/account", json={"current_password": "x", "code": "123456"}
+    )
     assert response.status_code == 401
 
 
 def test_delete_account_without_a_csrf_header_is_rejected_when_a_session_cookie_is_present(
     api_env: Engine,
 ) -> None:
+    """Security review 2026-12-22 M1: a body is now required for DELETE /account -- sending
+    a well-formed (if bogus) one proves the route-level CSRF dependency is still checked
+    BEFORE the body is ever parsed/validated (403 with its own detail, never a 422)."""
     client = _client()
     creds = _credentials()
     client.post("/auth/register", json=creds)
     client.post("/auth/login", json=creds)
     # The client's cookie jar carries the session cookie from the login response, so this
     # request is cookie-authenticated -- but no X-CSRF-Token header is attached.
-    response = client.delete("/account")
+    response = client.request(
+        "DELETE", "/account", json={"current_password": "wrong password", "code": "000000"}
+    )
     assert response.status_code == 403
+    assert response.json()["detail"] == "missing or invalid CSRF token"
 
 
 def test_resend_verification_needs_no_csrf_token(api_env: Engine) -> None:

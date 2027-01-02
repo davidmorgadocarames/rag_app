@@ -23,10 +23,14 @@ one-per-user (``user_id`` is the primary key) -- it cascades away with the accou
 **"Finite MFA request budget" is this SAME mechanism**, not a second, separate budget:
 the first ``MFA_LOCKOUT_THRESHOLD`` failures cost nothing (the account's finite free
 budget, same wording as ``rag_app.lockout``'s own ``LOCKOUT_THRESHOLD`` docstring); the
-next one locks, growing exponentially. Wired only into ``/account/mfa/step-up`` today
-(``rag_app.api.admin.mfa_step_up``) -- ``/account/mfa/confirm`` and ``/account/mfa/
-enroll``'s re-enrolment proof stay on the existing time-windowed ``_rate_limit_mfa`` token
-bucket only (self-reported boundary, unchanged from before this block -- see the ADR)."""
+next one locks, growing exponentially. Shared, PER ACCOUNT, by ``/account/mfa/step-up``
+(``rag_app.api.admin.mfa_step_up``), ``/auth/login/mfa`` (``rag_app.api.auth.login_mfa``)
+and ``DELETE /account``'s re-authentication (``rag_app.api.auth.delete_account``) -- a
+deliberate choice, not an oversight: an attacker cannot dodge or reset the budget by
+alternating between these routes against the same account. ``/account/mfa/confirm`` and
+``/account/mfa/enroll``'s re-enrolment proof stay on the existing time-windowed
+``_rate_limit_mfa`` token bucket only (self-reported boundary, unchanged from before this
+block -- see the ADR)."""
 
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ from dataclasses import dataclass
 
 import pyotp
 from pyotp import utils as _pyotp_utils
-from sqlalchemy import or_, text, update
+from sqlalchemy import exists, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import MfaRecoveryCode, UserMfa
@@ -161,6 +165,24 @@ def generate_totp_secret() -> str:
     return pyotp.random_base32()
 
 
+_dummy_totp_secret: str | None = None
+
+
+def dummy_totp_secret() -> str:
+    """A REAL, well-formed base32 secret -- never any account's own -- computed once per
+    process (lazily) and cached, same precedent as ``rag_app.security.dummy_password_hash``.
+    A caller that must verify a submitted code against an account with NO enabled MFA record
+    (defensive-only today -- every account is expected to enrol MFA) runs the SAME
+    ``verify_totp_code_with_step`` computation against this secret instead of skipping the
+    call outright -- so
+    "was there a real record to check against" never becomes a timing/branch signal of its
+    own, the same discipline ``dummy_password_hash`` already applies to a missing account."""
+    global _dummy_totp_secret
+    if _dummy_totp_secret is None:
+        _dummy_totp_secret = pyotp.random_base32()
+    return _dummy_totp_secret
+
+
 def provisioning_uri(secret: str, email: str) -> str:
     """``otpauth://totp/...`` URI for a client-side QR code (``pyotp``'s own builder --
     never hand-rolled string formatting, so the encoding of the email/issuer is correct)."""
@@ -257,6 +279,31 @@ def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool
         .values(used_at=dt.datetime.now(dt.UTC))
     )
     return claimed.rowcount > 0
+
+
+def recovery_code_valid(session: Session, user_id: uuid.UUID, code: str) -> bool:
+    """Read-only counterpart of :func:`claim_recovery_code` -- a plain ``EXISTS``, never a
+    write. Callers that must evaluate the password AND the code together before deciding
+    anything (``rag_app.api.auth.delete_account``: a password failure must never skip the
+    code work, or its absence becomes its own oracle) check validity with this function
+    FIRST and only call the atomic, stateful
+    :func:`claim_recovery_code` once every other proof (password, lockout) has ALSO passed --
+    this function alone never consumes/burns the code, so a request that fails for an
+    unrelated reason (e.g. the wrong password) never costs the user their one-time code.
+    A TOCTOU race between this read and the later claim is harmless: the claim's own atomic
+    ``UPDATE`` is still the single source of truth and simply returns ``False`` (treated as
+    any other failure) if a concurrent caller claimed the code in between."""
+    return bool(
+        session.scalar(
+            select(
+                exists().where(
+                    MfaRecoveryCode.user_id == user_id,
+                    MfaRecoveryCode.code_hash == hash_recovery_code(code),
+                    MfaRecoveryCode.used_at.is_(None),
+                )
+            )
+        )
+    )
 
 
 def claim_totp_step(session: Session, user_id: uuid.UUID, step: int) -> bool:
