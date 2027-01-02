@@ -608,7 +608,7 @@
 
 ## Coverage: features with no e2e spec
 
-**31 of 48** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**32 of 49** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres

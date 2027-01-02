@@ -354,7 +354,12 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     ``departments``) plus every earlier addition (``RequestLog``, ``DataExport``, ``Switch``),
     but neither ``SsoGroupDepartmentMap`` nor ``SsoIdentity`` yet -- there is nothing
     class-level to assert absent for ``chunk_hidden_text`` itself, since it only adds columns
-    to the existing ``Chunk`` class rather than a new one."""
+    to the existing ``Chunk`` class rather than a new one. Two later migrations
+    (``0027_audit_event_dedup``, ``0028_jobs``) landed between ``chunk_hidden_text`` and this
+    block's own migration (now ``0029_sso_group_map``, renumbered twice to stay a single
+    head); both are "ormless" (raw SQL only, no ``db.models`` class) so neither widens the
+    window this test walks -- the two newest MODEL-TOUCHING migrations stay
+    ``sso_group_map``/``chunk_hidden_text``, unchanged by either landing."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")

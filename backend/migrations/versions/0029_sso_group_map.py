@@ -2,14 +2,17 @@
 IdP group claim value to a department id, and one table linking a stable (issuer, subject)
 OIDC identity to a local account.
 
-Revision ID: 0027_sso_group_map
-Revises: 0026_chunk_hidden_text
+Revision ID: 0029_sso_group_map
+Revises: 0028_jobs
 Create Date: 2026-12-23
 
 Written against the integration branch's head at the time this work started
 (0024_departments); renumbered onto the migration already at the branch's ACTUAL head at this
 merge, since another migration landed a sibling head with the same file number first -- the
 merge tooling's own renumbering algorithm, run by hand at merge time, never mid-block.
+Renumbered again (0027 -> 0029) at a later update-merge: the integration branch had landed
+two more migrations at the 0027 slot in the meantime (`0027_audit_event_dedup`, then
+`0028_jobs`), so this file now follows `0028_jobs` instead, again to keep a single head.
 
 Expand-only: two brand-new tables, no change to any existing column (deliberately NOT a new
 column on `users` -- see `rag_app.db.models.SsoIdentity`'s own docstring for why); the
@@ -33,8 +36,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0027_sso_group_map"
-down_revision: str | None = "0026_chunk_hidden_text"
+revision: str = "0029_sso_group_map"
+down_revision: str | None = "0028_jobs"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -81,7 +84,7 @@ def _require_roles() -> None:
     missing = [r for r in REQUIRED_ROLES if r not in present]
     if missing:
         raise RuntimeError(
-            "0027 grants to database roles that do not exist: "
+            "0029 grants to database roles that do not exist: "
             + ", ".join(missing)
             + " — run db/roles.sql first (scripts/db/apply_roles.sh; compose db-roles)"
         )
@@ -101,7 +104,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     if op.get_bind().execute(text(REFUSE_DOWNGRADE_SQL)).scalar_one():
         raise RuntimeError(
-            "refusing to downgrade 0027: an admin has already configured a group->department"
+            "refusing to downgrade 0029: an admin has already configured a group->department"
             " mapping or at least one SSO account exists. The downgrade is not a rollback"
             " path once such data exists -- roll back images instead (ADR phase 11, Rollback)."
         )
