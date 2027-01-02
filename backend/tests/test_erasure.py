@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import Engine, create_engine, event, func, select, text
+from sqlalchemy import Engine, create_engine, event, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -116,7 +116,7 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
         # state), before users.
         "doc_token_buckets",
-        # T17.2.1 (0026, block 17-D1, dormant/X13): same "still explicit" shape as
+        # T17.2.1 (0027, block 17-D1, dormant/X13): same "still explicit" shape as
         # doc_token_buckets above -- a job (queue state + encrypted payload), before users.
         "jobs",
         # T21.1.1 (0024, block 21-B): membership rows, same "still explicit" shape as
@@ -347,18 +347,29 @@ def test_x3_nonobvious_registry_is_enforced_not_just_declared(
 def test_delete_account_is_a_short_step_then_202_and_the_session_dies(
     db_engine: Engine, master_key: str
 ) -> None:
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     user_id, email = _make_user(db_engine)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
     client = TestClient(create_app())  # no lifespan: the fingerprint is not under test here
     # T12.5.3: no Bearer -- a real session (see conftest.cookie_auth_headers).
     auth = cookie_auth_headers(db_engine, user_id)
     assert client.get("/auth/me", headers=auth).status_code == 200
 
-    res = client.delete("/account", headers=auth)
+    # Security review 2026-12-22 M1: DELETE /account now needs the current password plus a
+    # one-time TOTP/recovery code.
+    res = client.request(
+        "DELETE",
+        "/account",
+        headers=auth,
+        json={"current_password": "correct horse battery", "code": pyotp.TOTP(secret).now()},
+    )
     assert res.status_code == 202
     assert res.json() == {"detail": erasure.ERASURE_ACCEPTED_MESSAGE}
     assert f"{BACKUP_RETENTION_DAYS} days" in res.json()["detail"]
@@ -433,20 +444,31 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     db_engine: Engine, master_key: str
 ) -> None:
     """DA-G1-4: the API maps the request path's lock timeout to 503 + Retry-After (not a
-    generic 500); nothing changed, and the same request succeeds once the lock is gone."""
+    generic 500); nothing changed, and the same request succeeds once the lock is gone.
+
+    Security review 2026-12-22 M1 (Risks): the TOTP code's atomic claim shares the SAME
+    transaction as the erasure short step -- a lock-timeout 503 rolls BOTH back, so the
+    exact SAME one-time code (never claimed) still works on the retry below. If a future
+    change split the claim into its own, earlier commit, this would start failing (403 on
+    the retry, "code already used") instead of silently burning the user's code."""
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     user_id, _ = _make_user(db_engine, conversations=1, messages=1)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
     # T12.5.3: no Bearer -- a real session (see conftest.cookie_auth_headers).
     auth = cookie_auth_headers(db_engine, user_id)
     client = TestClient(create_app(), raise_server_exceptions=False)
+    body = {"current_password": "correct horse battery", "code": pyotp.TOTP(secret).now()}
     with db_engine.connect() as holder:
         holder.begin()
         holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": user_id})
-        busy = client.delete("/account", headers=auth)
+        busy = client.request("DELETE", "/account", headers=auth, json=body)
         holder.rollback()
     assert busy.status_code == 503, busy.text
     assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
@@ -454,7 +476,581 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     state = _counts(db_engine, user_id)
     assert state["keys"] == 1 and state["tombstone"] is None  # nothing changed
     assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
-    assert client.delete("/account", headers=auth).status_code == 202
+    retry = client.request("DELETE", "/account", headers=auth, json=body)
+    assert retry.status_code == 202, retry.text
+
+
+# --- Security review 2026-12-22 M1: re-authentication before erasure ----------------------
+
+
+def _delete(client, auth, password, code):  # noqa: ANN001, ANN201 - TestClient/dict, local helper
+    return client.request(
+        "DELETE", "/account", headers=auth, json={"current_password": password, "code": code}
+    )
+
+
+def _erasure_test_app_and_user(db_engine: Engine, **make_user_kwargs: object):  # noqa: ANN201
+    """Common setup for the re-auth tests below: a user, MFA enrolled with a KNOWN secret,
+    and a cookie-authenticated client -- returns ``(client, auth, secret)``."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    user_id, _ = _make_user(db_engine, conversations=0, token=False, **make_user_kwargs)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
+    auth = cookie_auth_headers(db_engine, user_id)
+    return TestClient(create_app()), auth, secret, user_id
+
+
+@pytest.mark.db
+def test_delete_account_with_no_body_is_rejected_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    """A missing body never even reaches the route handler -- pydantic's own
+    ``StrictModel`` validation rejects it first (422, stricter than the uniform 403 every
+    OTHER failure below shares), but the invariant that matters is identical: no erasure."""
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = client.request("DELETE", "/account", headers=auth)
+    assert res.status_code == 422
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_the_wrong_password_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "wrong password", pyotp.TOTP(secret).now())
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+    assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
+
+
+@pytest.mark.db
+def test_delete_account_with_the_right_password_and_a_wrong_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "correct horse battery", "000000")
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_wrong_password_and_wrong_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "wrong password", "000000")
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_wrong_password_and_a_valid_code_does_not_consume_the_code(
+    db_engine: Engine, master_key: str
+) -> None:
+    """A wrong password must never burn an otherwise-valid code -- the SAME code still
+    works once the correct password is given afterwards."""
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    wrong = _delete(client, auth, "wrong password", code)
+    assert wrong.status_code == 403
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+    right = _delete(client, auth, "correct horse battery", code)
+    assert right.status_code == 202, right.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_repeated_wrong_password_with_a_valid_code_locks_out_code_unburnt(
+    db_engine: Engine, master_key: str
+) -> None:
+    """RED on the previous fix round: a wrong password with a STILL-VALID code never
+    incremented the MFA lockout at all (only a wrong code did), so an attacker holding one
+    valid code could brute-force the password indefinitely with no account-level lockout --
+    the code is never consumed on a failure either way, so it never ran out. Fixed: every
+    failed attempt counts toward the SAME lockout, whichever proof was wrong; proves the
+    account locks out at the usual threshold AND the code still works once unlocked."""
+    import pyotp
+
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        attempt = _delete(client, auth, "wrong password", code)
+        assert attempt.status_code == 403
+    locked = _delete(client, auth, "wrong password", code)
+    assert locked.status_code == 429
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+    # Simulate the lock expiring (same technique as test_mfa_lockout.py's own reset-gap
+    # test) -- the SAME code, never consumed by any of the failures above, still works.
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE mfa_lockouts SET locked_until = now() - interval '1 second'"
+                " WHERE user_id = :u"
+            ),
+            {"u": user_id},
+        )
+    unlocked = _delete(client, auth, "correct horse battery", code)
+    assert unlocked.status_code == 202, unlocked.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_lockout_counts_mixed_failure_kinds_together(
+    db_engine: Engine, master_key: str
+) -> None:
+    """One uniform counter: a mix of wrong-password and wrong-code attempts accumulates
+    toward the SAME threshold, proving the lockout is not split per failure kind."""
+    import pyotp
+
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    kinds = [
+        ("wrong password", code),  # wrong password, right code
+        ("correct horse battery", "000000"),  # right password, wrong code
+        ("wrong password", "000000"),  # both wrong
+    ]
+    failures = 0
+    while failures <= mfa_service.MFA_LOCKOUT_THRESHOLD:
+        password, attempt_code = kinds[failures % len(kinds)]
+        res = _delete(client, auth, password, attempt_code)
+        assert res.status_code == 403
+        failures += 1
+    locked = _delete(client, auth, "correct horse battery", code)
+    assert locked.status_code == 429
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_a_successful_attempt_clears_the_lockout_counter(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Documents the reset rule: a genuine success clears the SAME counter the failures
+    above increment, the same rule every other MFA route already follows."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD - 1):
+        _delete(client, auth, "wrong password", "000000")
+    with db_engine.connect() as conn:
+        failed_count_before = conn.execute(
+            text("SELECT failed_count FROM mfa_lockouts WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert failed_count_before == mfa_service.MFA_LOCKOUT_THRESHOLD - 1
+
+    import pyotp
+
+    code = pyotp.TOTP(secret).now()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 202, res.text
+
+    with db_engine.connect() as conn:
+        failed_count = conn.execute(
+            text("SELECT failed_count FROM mfa_lockouts WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert failed_count == 0
+
+
+@pytest.mark.db
+def test_delete_account_lockout_is_shared_with_account_mfa_step_up_no_bypass_by_alternating(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The lockout this route uses is the SAME per-account counter `/account/mfa/step-up`
+    uses -- documented, not an accident: an attacker cannot reset or dodge the budget by
+    alternating between the two endpoints. Driving it to the threshold via `DELETE /account`
+    also locks out `/account/mfa/step-up` for the SAME account."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        _delete(client, auth, "correct horse battery", "000000")
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+
+    step_up = client.post("/account/mfa/step-up", headers=auth, json={"code": "000000"})
+    assert step_up.status_code == 429
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_while_mfa_locked_returns_429_regardless_of_the_password(
+    db_engine: Engine, master_key: str
+) -> None:
+    """RED on the old short-circuiting code: a correct password during an active MFA
+    lockout returned 429 while a wrong password short-circuited to 403 -- a status-code
+    oracle letting a stolen-cookie attacker binary-search the real password without ever
+    needing a valid code. Fixed: both return the SAME 429 body -- the lock is checked FIRST
+    and answered identically whatever the password is."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        _delete(client, auth, "correct horse battery", "000000")
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+
+    with_right_password = _delete(client, auth, "correct horse battery", "000000")
+    with_wrong_password = _delete(client, auth, "definitely not the password", "000000")
+    assert with_right_password.status_code == 429
+    assert with_wrong_password.status_code == 429
+    assert with_right_password.json() == with_wrong_password.json()
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_always_runs_both_verifiers_regardless_of_which_proof_is_wrong(
+    db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wrong password must never skip the code check (or vice versa) -- a timing oracle
+    even before any lockout. Wall-clock timing parity is too flaky
+    to assert directly in CI, so this spies on both verifiers to prove the WORK is constant:
+    both run on every attempt, whichever proof is wrong."""
+    import pyotp
+
+    from rag_app import mfa as mfa_module
+    from rag_app.api import auth as auth_module
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    password_calls: list[int] = []
+    code_calls: list[int] = []
+    real_verify_password = auth_module.verify_password
+    real_verify_totp = mfa_module.verify_totp_code_with_step
+
+    def spy_password(*a: object, **k: object) -> bool:
+        password_calls.append(1)
+        return real_verify_password(*a, **k)  # type: ignore[arg-type]
+
+    def spy_totp(*a: object, **k: object) -> int | None:
+        code_calls.append(1)
+        return real_verify_totp(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auth_module, "verify_password", spy_password)
+    monkeypatch.setattr(mfa_module, "verify_totp_code_with_step", spy_totp)
+
+    _delete(client, auth, "wrong password", pyotp.TOTP(secret).now())
+    assert len(password_calls) == 1 and len(code_calls) == 1
+
+    _delete(client, auth, "correct horse battery", "000000")
+    assert len(password_calls) == 2 and len(code_calls) == 2
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_the_right_password_and_a_recovery_code_is_202(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The recovery-code path, never exercised by the TOTP-only happy-path test above."""
+    from rag_app.db.models import MfaRecoveryCode
+    from rag_app.mfa import hash_recovery_code
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    # mfa_recovery_codes.code_hash is UNIQUE across every account (not scoped per user) --
+    # a fresh code per test, never a shared literal, avoids colliding with another test.
+    code = f"{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}".upper()
+    with Session(db_engine) as session:
+        session.add(MfaRecoveryCode(user_id=user_id, code_hash=hash_recovery_code(code)))
+        session.commit()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 202, res.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_with_an_already_used_recovery_code_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    from rag_app.db.models import MfaRecoveryCode
+    from rag_app.mfa import hash_recovery_code
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = f"{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}".upper()
+    with Session(db_engine) as session:
+        session.add(
+            MfaRecoveryCode(
+                user_id=user_id, code_hash=hash_recovery_code(code), used_at=dt.datetime.now(dt.UTC)
+            )
+        )
+        session.commit()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_a_stale_out_of_window_totp_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    """ "Expired code" edge case: a code from well outside the +/-1 step tolerance
+    (``verify_totp_code_with_step``'s own window) is rejected exactly like a wrong one --
+    never a distinct signal (no oracle)."""
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    stale_time = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    stale_code = pyotp.TOTP(secret).at(stale_time)
+    res = _delete(client, auth, "correct horse battery", stale_code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_a_replayed_totp_code_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The SAME anti-replay claim as everywhere else (``claim_totp_step``) -- a code already
+    claimed by an UNRELATED MFA action (here: directly, at the DB level, same precedent as
+    ``test_mfa.py``'s own concurrency tests) cannot be claimed again by erasure."""
+    import pyotp
+
+    from rag_app.mfa import claim_totp_step, verify_totp_code_with_step
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    step = verify_totp_code_with_step(secret, code)
+    assert step is not None
+    with Session(db_engine) as session:
+        assert claim_totp_step(session, user_id, step) is True
+        session.commit()
+
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_repeated_wrong_codes_locks_out_like_any_other_mfa_check(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Rate limiting of attempts: the SAME per-account MFA lockout ``/auth/login/mfa`` and
+    ``/account/mfa/step-up`` already enforce also counts a wrong erasure code -- the account
+    is locked out of erasure guesses too, not just login, once the free-attempt budget
+    (``MFA_LOCKOUT_THRESHOLD``) is spent."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    # The lock engages once failed_count would exceed the threshold (mfa.py's own SQL:
+    # `failed_count + 1 > threshold`) -- one MORE failure than the threshold itself.
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        attempt = _delete(client, auth, "correct horse battery", "000000")
+        assert attempt.status_code == 403
+    locked = _delete(client, auth, "correct horse battery", "000000")
+    assert locked.status_code == 429
+    assert "Retry-After" in locked.headers
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_on_a_null_password_hash_account_is_403_never_500(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Defensive only -- a row with
+    ``password_hash IS NULL`` (today: created by the set-password-link flow before the link
+    is used, ``api/admin.py``'s invite path) cannot self-erase through this route either,
+    the same as it cannot log in: the password check always fails (``user.password_hash is
+    not None and ...``), even with a genuinely valid code. Proves the erasure route never
+    turns that into an unhandled 500."""
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    import pyotp
+
+    with db_engine.begin() as conn:
+        conn.execute(text("UPDATE users SET password_hash = NULL WHERE id = :u"), {"u": user_id})
+    res = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_concurrent_delete_account_calls_with_the_same_code_let_exactly_one_through(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Concurrent erasure requests (e.g. a doubled click -- the frontend's own `submitting`
+    guard is client-side only): two simultaneous calls presenting the SAME one-time code must never
+    both succeed -- ``claim_totp_step``'s atomic UPDATE (X10) lets exactly one through,
+    whatever the database's scheduling, and the account ends up erased exactly once."""
+    import threading
+
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    barrier = threading.Barrier(2)
+    results: list[int] = []
+    lock = threading.Lock()
+
+    def call() -> None:
+        barrier.wait()
+        res = _delete(client, auth, "correct horse battery", code)
+        with lock:
+            results.append(res.status_code)
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert sorted(results) == [202, 403]
+    assert _counts(db_engine, user_id)["keys"] == 0  # erased exactly once, never twice
+
+
+def _make_admin(engine: Engine) -> uuid.UUID:
+    from rag_app.db.models import User
+    from rag_app.security import hash_password
+
+    with Session(engine) as session:
+        user = User(
+            email=f"admin-{uuid.uuid4().hex[:10]}@example.test",
+            password_hash=hash_password("correct horse battery"),
+            role="admin",
+        )
+        session.add(user)
+        session.flush()
+        session.commit()
+        return user.id
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-admin-guard tests below -- same helper and same
+    reasoning as ``backend/tests/security/test_admin_api.py``'s own copy: ``db_url`` is
+    session-scoped (one physical database for the whole pytest run), so earlier tests have
+    already created admin accounts that are still live. Marks them ``deleted_at`` only (NOT
+    a real erasure: no email scrub, no session revoke) so "only remaining admin" is
+    deterministic regardless of execution order."""
+    from rag_app.db.models import User
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
+
+
+@pytest.mark.db
+def test_delete_account_409s_when_the_caller_is_the_only_remaining_admin(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Security review 2026-12-22 M2: self-service erasure (``DELETE /account``) used to let
+    the last admin erase themselves with no recovery path left (only the offline
+    ``rag_app.admin`` CLI). Same 409, same wording as
+    ``rag_app.api.admin.admin_erase_user``'s own DEC-033 guard -- this fails on the old
+    code (no guard existed in ``delete_account`` at all). Sends a valid re-auth body (M1's
+    own password+code requirement, merged in after M2 was first written) -- the guard must
+    still fire even when re-authentication itself succeeds."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    _retire_every_live_admin(db_engine)  # only THIS admin stays live
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app())
+
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert response.status_code == 409, response.text
+    assert "only remaining admin" in response.json()["detail"]
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
+    assert client.get("/auth/me", headers=auth).status_code == 200  # still a live session
+
+
+@pytest.mark.db
+def test_delete_account_allows_an_admin_to_self_erase_while_another_admin_remains(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The guard only ever counts how many LIVE admin rows are left (DEC-033's own rule,
+    shared via ``rag_app.switches.store.guard_last_live_admin``) -- self-erase stays allowed
+    whenever at least one OTHER admin remains. Sends a valid re-auth body (M1)."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    _other_admin = _make_admin(db_engine)  # keeps at least one admin alive after this erase
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app())
+
+    response = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert response.status_code == 202, response.text
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is not None
+
+
+@pytest.mark.db
+def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-last-admin-3: the guard's ``FOR UPDATE`` runs inside the same DEC-035
+    503 + Retry-After handling as ``request_erasure`` (it used to sit before that ``try`` --
+    a lock timeout there was a 500 on the old code). Sends a valid re-auth body (M1)."""
+    import pyotp
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    bystander_admin = _make_admin(db_engine)
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, admin_id)
+        session.commit()
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_admin})
+        busy = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
 
 
 @pytest.mark.db
@@ -661,7 +1257,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
         # request, so no doc_token_buckets row exists for them either.
         "doc_token_buckets": 0,
-        # T17.2.1 (0026, block 17-D1, dormant/X13): this user never enqueued a job.
+        # T17.2.1 (0027, block 17-D1, dormant/X13): this user never enqueued a job.
         "jobs": 0,
         # T21.1.1/T21.1.3 (0024, block 21-B): ``_make_user`` creates this account AFTER the
         # migration's own one-off backfill already ran, so it has no department row at all

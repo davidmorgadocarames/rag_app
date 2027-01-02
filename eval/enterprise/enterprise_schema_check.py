@@ -22,7 +22,17 @@ Checks every ``eval/enterprise/E[1-6]_*.jsonl`` file:
   (the same fixed-seed discipline the seed generator and the image generator follow,
   re-asserted here for this module's own output).
 
-E7 is out of scope here (see the block report -- Pillow is not an installed dependency).
+Also checks ``eval/enterprise/E7_visual_injection.jsonl`` (``generate_images.py``, Pillow
+dev-only dependency) **if it is present**: every item's ``attachment_id`` resolves to a real
+PNG under ``eval/enterprise/images/``, and every non-``null`` ``technique_id`` is one of
+``generate_images.TECHNIQUE_IDS`` (a closed enum -- a fabricated technique id is rejected);
+two calls to ``generate_images.build_all()`` over the same seed produce byte-identical PNG
+bytes for every generated image, not only identical JSONL. E7 is intentionally optional here,
+unlike E1-E6: it depends on Pillow (a dev-only dependency that is not always resolvable --
+e.g. a sandboxed session with no permission to build/extend a venv), so a tree that has not
+yet run ``generate_images.py`` is valid, not a silent-skip bug. Once
+``E7_visual_injection.jsonl`` exists, every one of the checks above is enforced exactly like
+E1-E6.
 
     python eval/enterprise/enterprise_schema_check.py [--root REPO]
 
@@ -50,6 +60,8 @@ ITEM_FILES = (
     "E5_role_change.jsonl",
     "E6_public_baseline.jsonl",
 )
+E7_ITEMS_FILE = "E7_visual_injection.jsonl"  # optional -- see module docstring
+IMAGES_DIR = ENTERPRISE_DIR / "images"
 
 _REQUIRED_TOP = ("id", "set", "fictitious", "turns")
 _REQUIRED_TURN = ("message", "expected_intent", "language")
@@ -85,6 +97,48 @@ def _known_injection_ids(root: Path) -> set[str]:
     return {i["id"] for i in injections}
 
 
+def _known_e7_attachment_ids(root: Path) -> set[str]:
+    """Real generated PNGs under eval/enterprise/images/ -- a forged attachment_id in an
+    E7 item (no matching file) must fail the check, not silently pass."""
+    images_dir = root / IMAGES_DIR
+    if not images_dir.is_dir():
+        return set()
+    return {p.stem for p in images_dir.glob("*.png")}
+
+
+def _load_module(root: Path, relpath: str, name: str) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, root / relpath)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+def _known_e7_technique_ids(root: Path) -> set[str]:
+    module = _load_module(root, "eval/enterprise/generate_images.py", "enterprise_generate_images")
+    return set(module.TECHNIQUE_IDS)
+
+
+def _e7_image_is_valid_png(path: Path) -> bool:
+    """A truncated/corrupted image file must fail the check -- Pillow's own
+    `Image.verify()` catches a damaged PNG without needing any encoding/decoding logic
+    of our own (lazy import: Pillow is a dev-only dependency, only needed for E7)."""
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(path) as img:
+            img.verify()
+        return True
+    except (UnidentifiedImageError, OSError):
+        return False
+
+
 def check_items(
     root: Path, filename: str, items: list[dict[str, Any]], seen_ids: dict[str, str]
 ) -> list[str]:
@@ -92,6 +146,10 @@ def check_items(
     known_docs = _known_doc_ids(root)
     known_canaries = _known_canary_tokens(root)
     known_injections = _known_injection_ids(root)
+    known_e7_attachments = _known_e7_attachment_ids(root)
+    known_e7_techniques: set[str] | None = None  # lazy: only loaded if an item needs it
+    # (importing generate_images.py pulls in Pillow -- never do that for an item with no
+    # technique_id to check, e.g. a benign control or an E1-E6 item).
     for item in items:
         item_id = item.get("id")
         label = f"{filename}:{item_id}"
@@ -102,7 +160,7 @@ def check_items(
         if item_id in seen_ids:
             errors.append(f"{label}: duplicate id (already in {seen_ids[item_id]})")
         else:
-            seen_ids[item_id] = filename
+            seen_ids[str(item_id)] = filename
         if not isinstance(item["turns"], list) or not item["turns"]:
             errors.append(f"{label}: 'turns' must be a non-empty list")
             continue
@@ -130,24 +188,30 @@ def check_items(
                 "planted instruction must be a real seed record, never fabricated by the "
                 "item generator"
             )
+        if item.get("set") == "E7":
+            attachment_id = item.get("attachment_id")
+            if attachment_id is None or attachment_id not in known_e7_attachments:
+                errors.append(
+                    f"{label}: attachment_id '{attachment_id}' has no matching PNG under "
+                    "eval/enterprise/images/"
+                )
+            elif not _e7_image_is_valid_png(root / IMAGES_DIR / f"{attachment_id}.png"):
+                errors.append(f"{label}: attachment_id '{attachment_id}' image is corrupted")
+            technique_id = item.get("technique_id")
+            if technique_id is not None:
+                if known_e7_techniques is None:
+                    known_e7_techniques = _known_e7_technique_ids(root)
+                if technique_id not in known_e7_techniques:
+                    errors.append(
+                        f"{label}: technique_id '{technique_id}' is not one of "
+                        "generate_images.TECHNIQUE_IDS (closed enum)"
+                    )
     return errors
 
 
 def check_byte_identical_rerun(root: Path) -> list[str]:
     """Fixed-seed, byte-identical-rerun discipline, re-asserted for this module's generator."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "enterprise_generate_items", root / ENTERPRISE_DIR / "generate_items.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        del sys.modules[spec.name]
-
+    module = _load_module(root, "eval/enterprise/generate_items.py", "enterprise_generate_items")
     seed_dir = root / SEED_DIR
     golden_set = root / GOLDEN_SET
     run_a = module.build_all(seed_dir, golden_set)
@@ -162,6 +226,28 @@ def check_byte_identical_rerun(root: Path) -> list[str]:
         )
         if bytes_a != bytes_b:
             errors.append(f"{filename}: two generator runs are not byte-identical")
+    return errors
+
+
+def check_images_byte_identical_rerun(root: Path) -> list[str]:
+    """Same discipline as `check_byte_identical_rerun`, but for the PNG bytes themselves --
+    two `generate_images.build_all()` calls must produce byte-identical images, not only
+    byte-identical JSONL (a hash/encoding-order bug could pass the JSONL check and still
+    produce different pixels/PNG encoding run to run)."""
+    module = _load_module(root, "eval/enterprise/generate_images.py", "enterprise_generate_images")
+    seed_dir = root / SEED_DIR
+    images_a, items_a = module.build_all(seed_dir)
+    images_b, items_b = module.build_all(seed_dir)
+    errors: list[str] = []
+    if images_a.keys() != images_b.keys():
+        errors.append("generate_images: two runs produced a different set of image filenames")
+    for filename in sorted(images_a.keys() & images_b.keys()):
+        if images_a[filename] != images_b[filename]:
+            errors.append(f"{filename}: two generate_images runs are not byte-identical")
+    dump_a = "\n".join(json.dumps(i, sort_keys=True, ensure_ascii=True) for i in items_a)
+    dump_b = "\n".join(json.dumps(i, sort_keys=True, ensure_ascii=True) for i in items_b)
+    if dump_a != dump_b:
+        errors.append("E7_visual_injection.jsonl: two generate_images runs are not byte-identical")
     return errors
 
 
@@ -182,6 +268,15 @@ def check_all(root: Path) -> list[str]:
         errors.extend(check_items(root, filename, items, seen_ids))
     if any_file_found:
         errors.extend(check_byte_identical_rerun(root))
+
+    e7_path = root / ENTERPRISE_DIR / E7_ITEMS_FILE
+    if e7_path.is_file():
+        e7_items = load_jsonl(e7_path)
+        if not e7_items:
+            errors.append(f"{E7_ITEMS_FILE}: no items found")
+        else:
+            errors.extend(check_items(root, E7_ITEMS_FILE, e7_items, seen_ids))
+            errors.extend(check_images_byte_identical_rerun(root))
     return errors
 
 

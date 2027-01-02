@@ -1,7 +1,7 @@
-"""The `jobs` table (0026, T17.2.1): a generic, cross-process job queue -- `FOR UPDATE SKIP
+"""The `jobs` table (0027, T17.2.1): a generic, cross-process job queue -- `FOR UPDATE SKIP
 LOCKED` claim, `pg_notify` wake-up, a lease with the SAME "staleness decided only by the
 row's own `lease_expires_at`" contract `rag_app.streaming.events.PostgresEventStore` already
-uses (DA-15-stream-be-fix-1), Fernet-encrypted payload. See migration 0026's own docstring
+uses (DA-15-stream-be-fix-1), Fernet-encrypted payload. See migration 0027's own docstring
 for the full design rationale (status machine, back-off, the `revision`/SSE contract).
 
 One shared mechanism (DEC-085): every later producer (16b-roles-be's `chat_generation`, a

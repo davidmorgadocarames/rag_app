@@ -43,10 +43,13 @@ const ME_FEATURES_ROUTES: readonly FeatureRoute[] = [
 // promotion flips `backend/src/rag_app/api/features/data_export.py`'s own registration to
 // `"launched"` (see `backend/src/rag_app/features.py`'s `launch_target` convention); same
 // "does not exist" guarantee in the normal shape as the dummy feature's own fragment above.
+// The download route is `POST` now: the one-use token is
+// gone from the query string -- the export id + a fresh one-time code now travel in a
+// CSRF-protected JSON body instead.
 const DATA_EXPORT_ROUTES: readonly FeatureRoute[] = [
   { method: "POST", pattern: /^\/account\/export$/, stage: "dormant" },
   { method: "GET", pattern: /^\/account\/export\/status$/, stage: "dormant" },
-  { method: "GET", pattern: /^\/account\/export\/download$/, stage: "dormant" },
+  { method: "POST", pattern: /^\/account\/export\/download$/, stage: "dormant" },
 ];
 
 // T15.13.2 (block 15-stream-fe; backend T15.13.1, block 15-stream-be): streaming v2's three

@@ -139,6 +139,18 @@ class ChangePasswordRequest(StrictModel):
         return self
 
 
+class DeleteAccountRequest(StrictModel):
+    """Security review 2026-12-22 M1 (``DELETE /account``): a stolen session cookie + CSRF
+    token alone must never be enough to crypto-shred an account -- the dialog proves BOTH
+    the account's current password AND a one-time TOTP/recovery code, in one call, same
+    bounds as ``MfaEnrollRequest``'s fields. No password-policy re-check here (unlike
+    ``ChangePasswordRequest``/``ResetPasswordRequest``) -- this is proof of the EXISTING
+    password, not a new one being set."""
+
+    current_password: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=6, max_length=64)
+
+
 class UserOut(BaseModel):
     id: str
     email: str | None  # None once erasure scrubbed it (0005)

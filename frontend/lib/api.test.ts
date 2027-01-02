@@ -127,7 +127,7 @@ test("logout and deleteAccount also go through the relative BFF path", async () 
   );
   try {
     await logout();
-    await deleteAccount();
+    await deleteAccount("correcthorse", "123456");
   } finally {
     globalThis.fetch = original;
   }

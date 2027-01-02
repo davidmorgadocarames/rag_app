@@ -2307,6 +2307,179 @@ checks could not reach):**
   `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
   original account, now used by that one file alone.
 
+### Fresh re-authentication before erasure (security review finding, 2026-12-22) — password
++ one-time code in one call, same short transaction as the delete
+
+Before this change, `DELETE /account` needed only a cookie-authenticated, CSRF-protected
+session — no password, no second-factor check. This adds `DeleteAccountRequest`
+(`current_password` + `code`) and, in `delete_account`: the account's per-account MFA
+lockout is read FIRST — if locked, every request gets the SAME `429`, whatever the
+password, nothing else is even checked. Otherwise the password check and the code check
+BOTH always run in full, never short-circuiting on either one alone (a dummy password hash
+and a dummy TOTP secret keep the SAME work on a missing password/record, same discipline as
+`login()`'s own `dummy_password_hash`) — only once both are read-only confirmed right does
+the code's atomic anti-replay claim (`claim_totp_step`/`claim_recovery_code`, the SAME one
+every other MFA route uses) actually run. Every failure — missing/wrong password, missing/
+wrong/replayed code — returns the identical `403 "re-authentication required"` body; no
+part of the account changes on any failure path.
+
+**Fix round (a status-code AND timing oracle, found in review).** An earlier version of
+this change called the existing password-only re-auth helper FIRST, which raises
+immediately on a wrong password — before the lockout read, the decrypt or the TOTP
+computation. Once an account was MFA-locked, a correct password therefore returned `429`
+while a wrong password still short-circuited to `403`: a stolen session+CSRF cookie (e.g.
+via XSS) could binary-search the real password from the status code alone, with no code
+needed at all, and even before any lockout, the extra lockout-read/decrypt/TOTP work only
+ever ran on the correct-password path, a timing signal. Fixed by moving the lockout read to
+the very front (answered identically regardless of the password) and making the password
+and code checks both unconditional, combined into one outcome before any branch.
+
+**Lockout semantics (documented, not incidental; a second review round corrected this).**
+The per-account MFA-lockout counter counts EVERY failed attempt uniformly — wrong password,
+wrong code, or both — never only code failures. An earlier version counted code failures
+only, on the reasoning that a right code with a wrong password "demonstrably knew the code,
+so there is no brute-force signal". That reasoning missed the actual risk: with the code
+never consumed on a failure either way, an attacker holding ONE still-valid code (e.g. a
+leaked recovery code) could brute-force the password indefinitely at the generic per-route
+rate limiter's own throughput, with no account-level lockout ever engaging — effectively
+unlimited password guessing per stolen session. Fixed: one counter, incremented the same
+way whatever proof failed (still never the code itself — the code is only ever consumed on
+a full success, below). A single uniform counter is itself no oracle (splitting it by proof
+would let the lockout's own onset time leak which half was wrong); a genuine success clears
+it, the same reset rule every other MFA route already follows. This is the SAME per-account
+counter `/account/mfa/step-up` and `/auth/login/mfa` already share — deliberately, so an
+attacker cannot dodge or reset the budget by alternating between endpoints against the same
+account.
+
+**Same-transaction claim, never a separate commit.** The code's claim runs on the SAME
+`Session` as `request_erasure` below it, with no commit in between — a lock/statement-
+timeout 503 from the erasure's own short step rolls the claim back together with it, so the
+user's one-time code is never burned by a busy row; a retry (same or fresh code) works.
+Splitting the claim into its own, earlier commit would silently reintroduce exactly that
+failure mode.
+
+**Password-less accounts — no code branch here.** Every account gets a system-generated
+password (built elsewhere, a later/parallel change); this change's own test coverage for a
+`password_hash IS NULL` row is purely defensive (the password check always evaluates to
+false for it, by construction) — proving a 403, never a 500, not a distinct SSO/IdP
+re-auth path.
+
+**Self-reported boundaries:**
+- No dedicated audit event for a failed erasure re-auth attempt beyond the existing
+  `EVENT_MFA_STEPUP_FAILURE`/`EVENT_MFA_LOCKOUT` rows the shared lockout machinery already
+  writes — the same gap the ADR section above (login-time MFA and step-up re-authentication)
+  already flags for `require_fresh_reauth` generally, not duplicated here.
+- `backend/src/rag_app/devtools/erasure_scale.py` (the `erasure-scale` gate step) and
+  `negative_control.py` (its one-off sibling) both needed a body on their own `DELETE
+  /account` calls — fixed with a per-synthetic-user seeded RECOVERY code (never the shared
+  TOTP secret: the erasure call follows a `/auth/login/mfa` call moments earlier that claims
+  the CURRENT 30-second TOTP step, so a second TOTP claim this soon could collide with it).
+  Not run here (DB-heavy, outside this change's own verification budget) — flagged for a
+  full gate confirmation.
+- `frontend/e2e/account-delete.spec.ts` needs a DEDICATED seeded account
+  (`E2E_ERASURE_EMAIL`, no `--with-mfa`, reusing `E2E_ADMIN_PASSWORD`) wired into
+  `scripts/gate.sh`'s own e2e seed list — `lib/e2eSignupBudget.test.ts`'s own tally shows
+  the shared backend process already sits exactly at `rag_app.risk.SignupTracker`'s
+  5-signups/hour/IP ceiling, so a real `registerAndReachChat` call here was not an option.
+  The spec `test.skip`s until that one line lands in `scripts/gate.sh`.
+
+## asvs-audit (2026-12-22) — EVENT_AUTHZ_DENIED + EVENT_UNEXPECTED_ERROR + SMTP header-injection guard (T15.24.5/6, V16.3.2/V16.3.4/V1.3.11, DEC-156)
+
+### Decision — dedup state lives in a NEW table, never on `audit_events` itself (T15.24.5)
+
+`audit_events` is deliberately append-only at the DB level (`secrag_app` has only
+`INSERT, SELECT` -- see the 15-C section above): the restricted app role cannot UPDATE a
+counter column on it without a new, broader grant that would weaken that invariant for
+every OTHER writer too. Rather than loosen it, the dedup/window state for
+`EVENT_AUTHZ_DENIED` lives in a brand-new, tiny table, `audit_event_dedup` (migration
+0027, renumbered from 0024, then 0026, across two update merges into `next` to keep a
+single alembic head) -- one atomic `INSERT ... ON CONFLICT (dedup_key) DO UPDATE` (X10, same template as
+`login_lockouts`/`security_alerts`) both advances/resets a window and tells the caller
+whether this occurrence is the first in a fresh window (write the real `audit_events` row)
+or a repeat (suppress it, only the counter grows). `dedup_key` is a keyed digest
+(`rag_app.audit.ip_hmac`, reused on arbitrary string material, not just IPs) -- no personal
+data, no FK to `users`, structurally outside the X3 erasure scan exactly like
+`security_alerts`'s own `dedup_key` (see that table's 0014 note) -- `audit.
+sweep_event_dedup` purges it after 1 day regardless, so this is short-lived
+flood-protection state, never a durable record of user activity.
+
+**Window length (60 s) and alert threshold (5 occurrences), the trade-off (per the brief's
+own §3):** long enough that a fast scanner's burst collapses into ONE `audit_events` row
+(and one alert-threshold count), short enough that a slow, deliberate probe -- one request
+every few minutes -- still gets a fresh row every time, never silently unrecorded after the
+first hit. Same back-off-reset trade-off `rag_app.lockout`'s own
+`LOCKOUT_RESET_AFTER_SECONDS` already documents. Keyed per-user only (`user_id`, never a
+separate IP axis): every call site (`require_permission`, `require_permission_and_mfa`,
+the ownership-404 path in `rag_app.api.conversations`/`rag_app.api.features.stream_v2`)
+runs AFTER authentication, so there is always a real `user_id` to key by -- unlike the
+pre-auth login/lockout path, which has no account yet and must fall back to an IP/email key.
+**Self-reported boundary:** this means a single compromised/shared-proxy source hammering
+MANY DIFFERENT accounts' authz checks is deduped/counted PER ACCOUNT, never collapsed
+across accounts by source IP -- out of scope for this block (same category as the existing
+DEBT-034 note on `rag_app.lockout`'s own IP-axis limitation).
+
+### Decision -- `session` is an optional, defaulted FastAPI dependency on `require_permission`/`require_permission_and_mfa`
+
+Adding a required `Session` parameter would have broken every existing direct, non-FastAPI
+unit-style call in `test_authz.py` (`dependency(_user(role))`, no DB involved by design --
+see that file's own module docstring). Instead, `session: Session = Depends(get_session)`
+is a DEFAULTED parameter: through a real FastAPI request it resolves to the SAME per-request
+session `CurrentUserDep` already pulled (the dependency cache, keyed by the `get_session`
+callable, makes this one connection, not two); called directly as plain Python, `session`
+stays the `fastapi.params.Depends` sentinel object, and `record_authz_denied` guards with
+`isinstance(session, Session)` before touching it -- the audit write is simply skipped in
+that shape, same "never let an observability side-effect break the primary security
+control" tolerance `rag_app.alerts.events.record_security_event_safe` already applies. Every
+NEW test added by this block passes a real `session` explicitly to exercise the write.
+
+### Decision -- the global exception handler is `app.exception_handler(Exception)`, not a `try/except` per route
+
+Registering a handler for the bare `Exception` class wires it into Starlette's OUTERMOST
+`ServerErrorMiddleware` (confirmed by reading `starlette.middleware.errors` 1.7.0's source):
+a handler for `HTTPException` (or any other specific type) is resolved by the INNER
+`ExceptionMiddleware` first (MRO lookup), so a deliberately-raised 403/404 never reaches
+this handler at all -- proven by `test_unexpected_error.py`'s negative control. The handler
+writes `EVENT_UNEXPECTED_ERROR` (route pattern + exception class name, never the message)
+on its own session (`get_session_factory()`, the SAME process-wide singleton
+`rag_app.api.deps` already uses for the admin SSE stream -- never a fresh engine per
+exception) and returns the IDENTICAL `PlainTextResponse("Internal Server Error", 500)`
+Starlette's own default handler already returns with no handler installed at all --
+`ServerErrorMiddleware` still re-raises afterwards either way, so Uvicorn's own error
+logging and a test client's `raise_server_exceptions` are unaffected. This block only ADDS
+the audit/metric side effect; the client-visible 500 is unchanged.
+
+### Decision -- SMTP TLS-failure detection is real; DB TLS-failure detection is a documented boundary, not built
+
+`ssl.SSLError` is a clean, distinguishable Python exception type (a TLS handshake/
+certificate failure specifically) -- caught separately in `emailer._send`, before the
+broader `except OSError` that already treats every other transport failure as an ordinary,
+benign transient error (Mailpit not healthy yet right after `docker compose up`). It
+records `EVENT_UNEXPECTED_ERROR` with `result="smtp_tls_failure"` on its own short-lived
+session, best-effort, never raising.
+
+**DB TLS-failure detection was NOT built** (self-reported boundary, per the brief's own
+"say so plainly in the ADR" instruction): SQLAlchemy/psycopg's connection-failure exceptions
+(`sqlalchemy.exc.OperationalError` wrapping a driver-specific error) do not reliably
+distinguish a TLS handshake failure from an ordinary connection refusal/timeout without
+inspecting the error MESSAGE string -- fragile and driver-version-dependent, exactly the
+kind of over-claim this project's "fix gaps, not document" rule warns against. Any
+unhandled DB connection exception that reaches a route is still caught and recorded
+(generically, without the `tls`-specific label) by the global exception handler above --
+never silently lost, just without the specific classification. A future block with real
+evidence of a reliable driver-level signal (e.g. a psycopg2 `OperationalError` whose
+`.pgcode`/`.diag` reliably flags a TLS-specific failure, confirmed against the actual driver
+version in use) can add it; this block does not claim it.
+
+### SMTP header injection (V1.3.11)
+
+`emailer._send` now refuses a `To` containing CR/LF/any C0 control character outright
+(never strips it -- a stripped address could silently resolve to a DIFFERENT, wrong
+recipient) and neutralises the same class in `Subject` (a cosmetic field, safe to clean).
+Explicit and independent of whatever `email.message.EmailMessage`'s own header policy
+happens to do -- the exact ambiguity the matrix row flagged ("no automated test proves it
+either way"). Every `send_*` wrapper goes through `_send`, so one guard covers all six;
+`backend/tests/test_emailer_header_injection.py` proves it per wrapper.
+
 ## Client-side output-rendering hardening (2026-12-24)
 
 ### Context

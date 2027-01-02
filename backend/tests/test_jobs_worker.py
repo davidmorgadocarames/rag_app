@@ -8,12 +8,23 @@ import time
 import uuid
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_app.jobs import queue, worker
 
 pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def _data_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test in this file enqueues a job (Fernet-encrypted payload) or wraps a user's
+    data key, both of which need a real, valid Fernet key. CI never has a `backend/.env`
+    (the setting is deliberately unset there), so this must be set explicitly per test
+    rather than relying on a developer's own local `.env` -- same convention already used by
+    the sibling `test_jobs_api.py`'s own `env` fixture."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
 
 
 @pytest.fixture(autouse=True)
