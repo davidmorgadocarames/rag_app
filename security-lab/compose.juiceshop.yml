@@ -4,8 +4,8 @@
 # trusted against our own app. Its own project/network — never shares a network with
 # `secrag-attack` (compose.attack.yml) or the development stack (docs/security/PENTEST_ROE.md §1).
 #
-# Digest pin PENDING (security-lab/images.lock) -- resolving it and pulling the image is a
-# heavy, deferred step (docker pull); see this block's own report for the pending list.
+# Default pinned by digest (X1): resolved read-only via `docker buildx imagetools inspect`
+# (no image pull needed to read a manifest digest). JUICESHOP_IMAGE can still override it.
 # `internal: true` — same reasoning as compose.attack.yml's own network:
 # blocks outbound/forward routing, published ports still reach the host via DNAT.
 name: secrag-attack-juiceshop
@@ -17,7 +17,7 @@ networks:
 
 services:
   juiceshop:
-    image: ${JUICESHOP_IMAGE:-bkimminich/juice-shop:latest}
+    image: ${JUICESHOP_IMAGE:-bkimminich/juice-shop:latest@sha256:c8288fd89be5f223479806211603c3de10c62fc650bba101772f2aef5abeef0d}
     # Explicit name matching the `juice-?shop*` allow-list pattern
     # (scripts/attack/lib/common.sh) -- a tool container joined to this project's own network
     # resolves this name directly, same reasoning as compose.attack.yml's backend/frontend.
