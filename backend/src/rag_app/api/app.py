@@ -12,11 +12,16 @@ from sqlalchemy import text
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
+from rag_app import __version__, audit, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
 from rag_app.api.body_limit import BodyLimitMiddleware
-from rag_app.api.deps import SessionDep, load_block_ip_cache_at_startup, request_ip_is_blocked
+from rag_app.api.deps import (
+    SessionDep,
+    get_session_factory,
+    load_block_ip_cache_at_startup,
+    request_ip_is_blocked,
+)
 from rag_app.api.schemas import HealthResponse
 from rag_app.config import Settings, check_dev_only_flags, get_settings, validate_api_settings
 from rag_app.db.session import make_engine
@@ -180,7 +185,8 @@ class SecurityHeadersMiddleware:
     route's ``Cache-Control: no-cache``), never appended: exactly one value per name.
 
     An unhandled exception's 500 is produced by Starlette's ``ServerErrorMiddleware``, which
-    sits OUTSIDE every user middleware -- ``_internal_error`` below covers that one."""
+    sits OUTSIDE every user middleware -- ``_add_unexpected_error_handler`` below covers that
+    one."""
 
     def __init__(self, app: ASGIApp, *, docs_enabled: bool = False) -> None:
         self.app = app
@@ -203,24 +209,59 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-async def _internal_error(request: Request, exc: Exception) -> Response:
-    """The 500 for an unhandled exception, with the same security headers as every other
-    response. Same generic body Starlette sends by default -- no detail leaks; the exception
-    itself is still re-raised by ``ServerErrorMiddleware`` and logged by the server."""
-    docs_enabled = bool(getattr(request.app.state, "docs_enabled", False))
-    return PlainTextResponse(
-        "Internal Server Error",
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        headers=dict(security_headers_for(request.url.path, docs_enabled=docs_enabled)),
-    )
-
-
 def _add_security_headers(app: FastAPI, *, docs_enabled: bool) -> None:
-    """Wires both halves: the middleware for every response that reaches it, the exception
-    handler for the unhandled-exception 500 that never does. Must be the LAST middleware
-    added to ``app`` (outermost)."""
+    """Adds the middleware half only -- every response that reaches it gets the same
+    headers. The unhandled-exception 500, produced by Starlette's ``ServerErrorMiddleware``
+    OUTSIDE every user middleware, never reaches this one; ``_add_unexpected_error_handler``
+    below carries the same header set on that path instead. Must be the LAST middleware
+    added to ``app`` (outermost of the three user middlewares)."""
     app.add_middleware(SecurityHeadersMiddleware, docs_enabled=docs_enabled)
-    app.add_exception_handler(Exception, _internal_error)
+
+
+def _add_unexpected_error_handler(app: FastAPI) -> None:
+    """T15.24.5 (V16.3.4, Repudiation): an otherwise-unhandled exception writes
+    ``audit.EVENT_UNEXPECTED_ERROR`` (route + exception CLASS NAME, never ``str(exc)`` --
+    which could echo back whatever triggered it) and increments a counter, then returns the
+    same generic 500 ``ServerErrorMiddleware`` would have sent with no handler at all
+    (``starlette.middleware.errors.ServerErrorMiddleware.error_response`` -- confirmed by
+    reading that source: ``PlainTextResponse("Internal Server Error", status_code=500)``),
+    but with the same security headers every other response carries -- this is the one
+    response Starlette builds OUTSIDE every user middleware, so ``SecurityHeadersMiddleware``
+    above never sees it on its own.
+
+    Registering a handler for the bare ``Exception`` class wires it into Starlette's
+    OUTERMOST ``ServerErrorMiddleware`` (handlers for ``HTTPException``/any other SPECIFIC
+    exception type stay in the inner ``ExceptionMiddleware``, resolved first by MRO) -- a
+    deliberately-raised ``HTTPException`` (a plain 403/404 from this app's own code) is
+    handled there and NEVER reaches this function; see ``test_unexpected_error.py``'s
+    negative control. ``ServerErrorMiddleware`` re-raises the exception after sending the
+    response either way, so Uvicorn's own error logging and a test client's
+    ``raise_server_exceptions`` are unaffected -- this only ADDS the audit/metric/header side
+    effects, the client-visible status/body is unchanged."""
+
+    @app.exception_handler(Exception)
+    async def unexpected_error_handler(request: Request, exc: Exception) -> Response:
+        try:
+            route = request.scope.get("route")
+            target = getattr(route, "path", None) or request.url.path
+            factory = get_session_factory()
+            with factory() as session:
+                audit.record_event(
+                    session,
+                    audit.EVENT_UNEXPECTED_ERROR,
+                    target=target,
+                    result=type(exc).__name__,
+                )
+                session.commit()
+        except Exception:  # noqa: BLE001 - the audit write must never mask the real 500
+            logger.warning("failed to record EVENT_UNEXPECTED_ERROR", exc_info=True)
+        metrics.UNEXPECTED_ERROR_TOTAL.inc()
+        docs_enabled = bool(getattr(request.app.state, "docs_enabled", False))
+        return PlainTextResponse(
+            "Internal Server Error",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            headers=dict(security_headers_for(request.url.path, docs_enabled=docs_enabled)),
+        )
 
 
 def create_app(*, preview_all: bool = False) -> FastAPI:
@@ -259,15 +300,21 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # (see `_add_ip_block_enforcement`'s own docstring) -- a blocked response still gets the
     # same security headers every other response does.
     _add_ip_block_enforcement(app)
-    # A too-large body is rejected before the IP-block check
-    # or any route/background task ever sees it. Pure ASGI, added via `add_middleware`
-    # (Starlette inserts at the front of its own list, so the last one added wins the
-    # outermost slot -- same rule `_add_ip_block_enforcement`'s docstring explains).
+    # Added LAST of these two, so it ends up the OUTER of the first two -- a too-large body
+    # is rejected before the IP-block check or any route/background task ever sees it. Pure
+    # ASGI, added via `add_middleware` (Starlette inserts at the front of its own list, so
+    # the last one added wins the outermost slot -- same rule `_add_ip_block_enforcement`'s
+    # docstring explains).
     app.add_middleware(BodyLimitMiddleware)
-    # Added LAST = outermost: it only rewrites the response start, never reads the body, so
-    # the body cap above still runs before anything reads the body -- and its 413/204
-    # carries the security headers too.
+    # Added LAST of all three = outermost: it only rewrites the response start, never reads
+    # the body, so the body cap above still runs before anything reads the body -- and its
+    # 413/204, and the IP block's 403, carry the security headers too.
     _add_security_headers(app, docs_enabled=docs_enabled)
+    # A genuinely unhandled exception still writes an audit event and carries the same
+    # security headers -- independent of the three middlewares above (Starlette's
+    # ServerErrorMiddleware, not the `http` middleware stack), so call order here does not
+    # matter relative to them.
+    _add_unexpected_error_handler(app)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).

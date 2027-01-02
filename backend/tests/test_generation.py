@@ -1947,6 +1947,76 @@ def test_answer_question_stream_off_topic_emits_responding_without_retrieval() -
     assert chat.calls == 0
 
 
+# --- a message in neither EN nor ES gets a fixed "language not supported" notice ----------
+
+_GERMAN_QUERY = (
+    "Ich spreche gerne über Softwaresicherheit und Datenschutz heute Abend bei uns "
+    "zuhause, denn das Thema interessiert mich wirklich sehr."
+)
+
+
+def test_answer_question_still_answers_normally_and_appends_the_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message with positive evidence of another language still gets a REAL answer -- the
+    router IS called, retrieval DOES run -- with the fixed notice appended to the end, never
+    a refusal. Fails on a short-circuit design: ``chat.calls`` would be 0 and the text would
+    be ONLY the notice."""
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "Use prepared statements [1].")
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    answer = generation.answer_question(None, _GERMAN_QUERY, chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text.startswith("Use prepared statements [1].")
+    assert replies.TEMPLATE_UNSUPPORTED_LANGUAGE in answer.text
+    assert chat.calls > 0, "a real answer was generated, not a refusal"
+
+
+def test_answer_question_stream_still_answers_normally_and_appends_the_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    chat = _FakeChatStreamSeqWithRouterOutput(
+        router_output, [["Use ", "prepared ", "statements [1]."], ["GROUNDED"]]
+    )
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            _GERMAN_QUERY,
+            chat=chat,  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text.startswith("Use prepared statements [1].")
+    assert replies.TEMPLATE_UNSUPPORTED_LANGUAGE in result.answer.text
+    assert result.answer.abstained is False
+
+
+def test_understand_never_short_circuits_an_unsupported_language_message() -> None:
+    """The old short-circuit design is gone: ``understand`` still runs the fast path/router
+    for every message, regardless of ``classify_language``'s verdict."""
+    from rag_app.assistant.core import understand
+
+    result = RouterOutput(intent="security", language="en", standalone_query="x")
+    chat = _FakeChatSyncWithRouterOutput(result, "unused")
+    decision = understand(chat, _GERMAN_QUERY)  # type: ignore[arg-type]
+    assert decision.unsupported_language is True
+    assert decision.intent == "security"
+    assert chat.calls == 0  # chat_json (router) was used, not chat() (generation)
+
+
 def test_answer_question_abstention_is_conversational_when_no_chunks_are_retrieved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
